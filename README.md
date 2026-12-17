@@ -1,0 +1,53 @@
+# subagent-engine
+
+Minimal rebuild of the `pi-subagents` runtime core. It keeps one capability: launching child Pi subagent sessions and returning their results.
+
+## Architecture
+
+```text
+subagent tool
+   └─ requestsFrom(params)
+        └─ SubagentEngine.runMany()
+             ├─ AgentRegistry.resolve()   builtin + user + project markdown agents
+             ├─ planRun()                 pure request → LaunchPlan
+             ├─ SessionHost.open()        Pi AgentSession boundary
+             │    └─ PiSessionHost        lazy SDK, shared ModelRuntime, in-memory session
+             └─ SingleResult              output + usage + error + duration
+```
+
+- One request = one child `AgentSession`; parallel tasks are just `runMany`.
+- Foreground only. Results return through the tool call; no daemon, file watcher, polling loop, result files, or status scanner.
+- Session storage is in-memory, so there is no per-run disk I/O.
+- The Pi SDK is loaded lazily on the first launch and one `ModelRuntime` is shared by all children.
+- Agent discovery is synchronous and cached; no watchers.
+
+## Files
+
+| File | Responsibility |
+|---|---|
+| `index.ts` | Pi extension entry and child-recursion guard |
+| `src/tool.ts` | `subagent` TypeBox schema, validation, result rendering |
+| `src/engine.ts` | single/parallel run lifecycle, progress, abort, usage |
+| `src/plan.ts` | pure `AgentProfile + request → LaunchPlan` |
+| `src/agents.ts` | markdown frontmatter parser and agent discovery |
+| `src/pi-host.ts` | Pi SDK adapter (`createAgentSession`) |
+| `src/types.ts` | shared engine types |
+
+## Agent definitions
+
+Builtins live in `agents/` (`scout`, `worker`, `reviewer`, `oracle`, `delegate`). Custom agents are discovered from:
+
+1. `<cwd>/.pi/agents/*.md` and `<cwd>/.agents/*.md` (project, highest priority)
+2. `~/.pi/agent/agents/*.md` (user)
+3. packaged `agents/*.md` (builtin)
+
+Frontmatter keys: `name`, `description`, `model`, `thinking`, `tools`, `excludeTools`, `inheritProjectContext`. The markdown body is the child system prompt.
+
+## Test and benchmark
+
+```bash
+node --experimental-strip-types --test test/*.test.ts
+node --experimental-strip-types bench/engine-bench.ts
+```
+
+The benchmark measures orchestration overhead with a no-op host only; real run time is dominated by model and tool latency.
