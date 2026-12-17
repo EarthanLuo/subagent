@@ -2,6 +2,8 @@
 
 Minimal rebuild of the `pi-subagents` runtime core. It keeps one capability: launching child Pi subagent sessions and returning their results.
 
+See [PHILOSOPHY.md](PHILOSOPHY.md) for the design principles behind the core.
+
 ## Architecture
 
 ```text
