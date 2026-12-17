@@ -40,33 +40,32 @@ function addUsage(total: RunUsage, usage: SessionUsage | undefined): void {
 	total.cost += costValue(usage.cost);
 }
 
-function abortError(signal: AbortSignal | undefined): Error | undefined {
-	if (!signal?.aborted) return undefined;
+function abortError(signal: AbortSignal): Error {
 	return signal.reason instanceof Error ? signal.reason : new Error("Subagent run was aborted.");
 }
 
 function finalAssistantText(messages: readonly ChildMessage[]): string {
-	for (let index = messages.length - 1; index >= 0; index--) {
-		const message = messages[index]!;
-		if (message.role !== "assistant") continue;
-		const text = messageText(message);
-		if (text.trim()) return text;
-	}
-	return "";
+	const last = [...messages].reverse().find((message) => message.role === "assistant");
+	return last ? messageText(last) : "";
 }
 
-function terminalError(session: ChildSession, messages: readonly ChildMessage[]): string | undefined {
+function terminalError(messages: readonly ChildMessage[]): string | undefined {
 	const last = [...messages].reverse().find((message) => message.role === "assistant");
-	if (last?.errorMessage) return last.errorMessage;
-	if (last?.stopReason === "error" || last?.stopReason === "aborted") return `Subagent ended with stop reason '${last.stopReason}'.`;
-	void session;
+	if (!last) return undefined;
+	if (last.errorMessage) return last.errorMessage;
+	if (last.stopReason === "length") return "Subagent response was truncated (stop reason 'length').";
+	if (last.stopReason === "error" || last.stopReason === "aborted") return `Subagent ended with stop reason '${last.stopReason}'.`;
 	return undefined;
 }
+
+const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
 
 export interface SubagentEngineOptions {
 	registry?: AgentRegistry;
 	registryOptions?: AgentRegistryOptions;
 	host?: SessionHost;
+	/** Default wall-clock timeout per child; override per request with timeoutMs. */
+	timeoutMs?: number;
 }
 
 /**
@@ -77,10 +76,12 @@ export interface SubagentEngineOptions {
 export class SubagentEngine {
 	readonly registry: AgentRegistry;
 	private readonly host: SessionHost;
+	private readonly timeoutMs: number;
 
 	constructor(options: SubagentEngineOptions = {}) {
 		this.registry = options.registry ?? new AgentRegistry(options.registryOptions);
 		this.host = options.host ?? new PiSessionHost();
+		this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 	}
 
 	async run(index: number, request: SubagentRequest, options: RunOptions): Promise<ChildRunResult> {
@@ -104,24 +105,41 @@ export class SubagentEngine {
 		let output = "";
 		let failure: string | undefined;
 		let aborted = false;
-		const signal = options.signal;
-		const onAbort = (): void => {
-			aborted = true;
+		let timedOut = false;
+		const userSignal = options.signal;
+		const controller = new AbortController();
+		const forwardAbort = () => controller.abort(userSignal?.reason ?? new Error("Subagent run was aborted."));
+		if (userSignal?.aborted) forwardAbort();
+		else userSignal?.addEventListener("abort", forwardAbort, { once: true });
+		const timeoutMs = request.timeoutMs ?? this.timeoutMs;
+		const timer = setTimeout(() => {
+			timedOut = true;
+			controller.abort(new Error(`Subagent timed out after ${timeoutMs}ms.`));
+		}, timeoutMs);
+		const onStop = (): void => {
 			void session?.abort().catch(() => {});
 		};
-		signal?.addEventListener("abort", onAbort, { once: true });
+		controller.signal.addEventListener("abort", onStop, { once: true });
+		let onAbortRace: (() => void) | undefined;
+		const stopped = new Promise<never>((_, reject) => {
+			onAbortRace = () => reject(abortError(controller.signal));
+			if (controller.signal.aborted) onAbortRace();
+			else controller.signal.addEventListener("abort", onAbortRace, { once: true });
+		});
+		stopped.catch(() => {});
 
 		try {
+			if (controller.signal.aborted) throw abortError(controller.signal);
 			const profile = this.registry.resolve(request.agent, options.cwd);
 			const plan = planRun(profile, request, {
 				cwd: options.cwd,
-				signal,
+				signal: controller.signal,
 				parentModel: options.parentModel,
 				parentThinking: options.parentThinking,
 			});
 			progress({});
 			session = await this.host.open(plan);
-			if (aborted || signal?.aborted) await session.abort();
+			if (controller.signal.aborted) throw abortError(controller.signal);
 			unsubscribe = session.subscribe((event: ChildSessionEvent) => {
 				if (event.type === "tool_execution_start") {
 					toolCalls += 1;
@@ -131,28 +149,32 @@ export class SubagentEngine {
 				if (event.type !== "message_end" || event.message?.role !== "assistant") return;
 				turns += 1;
 				addUsage(usage, event.message.usage);
-				if (event.message.errorMessage) failure = event.message.errorMessage;
 				const text = messageText(event.message);
 				if (text.trim()) {
 					output = text;
 					progress({ output: text });
 				}
 			});
-			await session.prompt(request.task);
+			const prompt = session.prompt(request.task);
+			prompt.catch(() => {});
+			await Promise.race([prompt, stopped]);
 		} catch (error) {
 			failure ??= error instanceof Error ? error.message : String(error);
 		} finally {
-			const abortReason = abortError(signal);
-			if (aborted || abortReason) {
-				aborted = true;
-				failure = abortReason?.message ?? "Subagent run was aborted.";
+			clearTimeout(timer);
+			userSignal?.removeEventListener("abort", forwardAbort);
+			if (onAbortRace) controller.signal.removeEventListener("abort", onAbortRace);
+			controller.signal.removeEventListener("abort", onStop);
+			if (controller.signal.aborted) {
+				failure = abortError(controller.signal).message;
+				aborted = !timedOut;
 			}
 			unsubscribe?.();
-			signal?.removeEventListener("abort", onAbort);
 			if (session) {
 				const messages = session.messages;
-				if (!output) output = finalAssistantText(messages);
-				failure ??= terminalError(session, messages);
+				const finalText = finalAssistantText(messages);
+				if (finalText || messages.length) output = finalText;
+				failure ??= terminalError(messages);
 				try {
 					await session.dispose();
 				} catch (error) {
@@ -187,6 +209,7 @@ export class SubagentEngine {
 			toolCalls,
 			durationMs,
 			...(aborted ? { aborted: true } : {}),
+			...(timedOut ? { timedOut: true } : {}),
 		};
 	}
 

@@ -48,6 +48,7 @@ export class PiSessionHost implements SessionHost {
 	private readonly live = new Set<ChildSession>();
 
 	async open(plan: LaunchPlan): Promise<ChildSession> {
+		if (plan.signal?.aborted) throw plan.signal.reason instanceof Error ? plan.signal.reason : new Error("Subagent launch was aborted.");
 		const pi = await loadPi();
 		const runtime = await getRuntime(pi);
 		const agentDir = pi.getAgentDir();
@@ -80,6 +81,10 @@ export class PiSessionHost implements SessionHost {
 			...(plan.tools ? { tools: plan.tools } : {}),
 			...(plan.excludeTools?.length ? { excludeTools: plan.excludeTools } : {}),
 		});
+		if (plan.signal?.aborted) {
+			session.dispose();
+			throw plan.signal.reason instanceof Error ? plan.signal.reason : new Error("Subagent launch was aborted.");
+		}
 		await session.bindExtensions({ mode: "print", onError: () => {} });
 
 		let disposed = false;

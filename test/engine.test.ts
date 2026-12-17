@@ -31,6 +31,7 @@ class FakeSession implements ChildSession {
 	private releaseAbort: (() => void) | undefined;
 	disposed = false;
 	aborted = false;
+	promptCalls = 0;
 
 	constructor(plan: LaunchPlan, sessionId: string) {
 		this.plan = plan;
@@ -47,8 +48,10 @@ class FakeSession implements ChildSession {
 	}
 
 	async prompt(text: string): Promise<void> {
+		this.promptCalls += 1;
 		this.emit({ type: "tool_execution_start", toolName: "read" });
 		if (text.includes("slow")) await new Promise((resolve) => setTimeout(resolve, 30));
+		if (text.includes("hang")) await new Promise(() => {});
 		if (text.includes("abort-me")) {
 			await new Promise<void>((_, reject) => {
 				this.releaseAbort = () => reject(new Error("aborted"));
@@ -56,11 +59,16 @@ class FakeSession implements ChildSession {
 			});
 		}
 		if (text.includes("session-error")) throw new Error("prompt failed");
-		const content = this.plan.request.task.includes("fail") ? "" : `done:${text}`;
+		if (text.includes("retry")) {
+			const failed = { role: "assistant", content: [], stopReason: "error", errorMessage: "transient" };
+			this.messages.push(failed);
+			this.emit({ type: "message_end", message: failed });
+		}
+		const content = this.plan.request.task.includes("fail") ? "" : text.includes("truncated") ? "partial" : `done:${text}`;
 		const message = {
 			role: "assistant",
 			content: content ? [{ type: "text", text: content }] : [],
-			stopReason: "stop",
+			stopReason: text.includes("truncated") ? "length" : "stop",
 			usage: { input: 10, output: 5, cacheRead: 2, cacheWrite: 0, cost: { total: 0.01 } },
 		};
 		this.messages.push(message);
@@ -140,6 +148,7 @@ test("planRun resolves cwd, agent defaults and request overrides", () => {
 	assert.deepEqual(plan.parentModel, { provider: "parent", id: "model" });
 	assert.throws(() => planRun(profile, { agent: "test", task: "  " }, { cwd }), /must not be empty/);
 	assert.throws(() => planRun(profile, { agent: "test", task: "x", cwd: path.join(cwd, "missing") }, { cwd }), /does not exist/);
+	assert.throws(() => planRun(profile, { agent: "test", task: "x", timeoutMs: 0 }, { cwd }), /timeoutMs must be a positive integer/);
 });
 
 test("runs one child, reports progress, usage and disposes", async () => {
@@ -202,4 +211,60 @@ test("abort cancels a running child and disposes it", async () => {
 	assert.match(result!.error!, /user cancelled/);
 	assert.equal(host.sessions[0]!.aborted, true);
 	assert.equal(host.sessions[0]!.disposed, true);
+});
+
+test("times out a non-cooperative child and still disposes it", async () => {
+	const host = new FakeHost();
+	const engine = new SubagentEngine({ registry: emptyRegistry(), host });
+	const startedAt = Date.now();
+	const [result] = await engine.runMany([{ agent: "scout", task: "hang", timeoutMs: 20 }], { cwd: process.cwd() });
+	assert.equal(result!.exitCode, 1);
+	assert.equal(result!.timedOut, true);
+	assert.equal(result!.aborted, undefined);
+	assert.match(result!.error!, /timed out after 20ms/);
+	assert.equal(host.sessions[0]!.aborted, true);
+	assert.equal(host.sessions[0]!.disposed, true);
+	assert.ok(Date.now() - startedAt < 1000);
+});
+
+test("does not open a child when already aborted", async () => {
+	const host = new FakeHost();
+	const engine = new SubagentEngine({ registry: emptyRegistry(), host });
+	const controller = new AbortController();
+	controller.abort(new Error("already cancelled"));
+	const [result] = await engine.runMany([{ agent: "scout", task: "inspect" }], { cwd: process.cwd(), signal: controller.signal });
+	assert.equal(result!.exitCode, 1);
+	assert.equal(result!.aborted, true);
+	assert.match(result!.error!, /already cancelled/);
+	assert.equal(host.sessions.length, 0);
+});
+
+test("abort during session open never prompts and disposes the late session", async () => {
+	class SlowHost extends FakeHost {
+		override async open(plan: LaunchPlan): Promise<ChildSession> {
+			await new Promise((resolve) => setTimeout(resolve, 20));
+			return super.open(plan);
+		}
+	}
+	const host = new SlowHost();
+	const engine = new SubagentEngine({ registry: emptyRegistry(), host });
+	const controller = new AbortController();
+	setTimeout(() => controller.abort(new Error("cancelled during open")), 5);
+	const [result] = await engine.runMany([{ agent: "scout", task: "inspect" }], { cwd: process.cwd(), signal: controller.signal });
+	assert.equal(result!.exitCode, 1);
+	assert.equal(result!.aborted, true);
+	assert.match(result!.error!, /cancelled during open/);
+	assert.equal(host.sessions[0]!.promptCalls, 0);
+	assert.equal(host.sessions[0]!.disposed, true);
+});
+
+test("rejects truncated responses and accepts a successful retry", async () => {
+	const engine = new SubagentEngine({ registry: emptyRegistry(), host: new FakeHost() });
+	const [truncated] = await engine.runMany([{ agent: "scout", task: "truncated" }], { cwd: process.cwd() });
+	assert.equal(truncated!.exitCode, 1);
+	assert.equal(truncated!.output, "partial");
+	assert.match(truncated!.error!, /truncated/);
+	const [retried] = await engine.runMany([{ agent: "scout", task: "retry" }], { cwd: process.cwd() });
+	assert.equal(retried!.exitCode, 0);
+	assert.equal(retried!.output, "done:retry");
 });

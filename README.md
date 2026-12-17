@@ -20,6 +20,9 @@ subagent tool
 - Session storage is in-memory, so there is no per-run disk I/O.
 - The Pi SDK is loaded lazily on the first launch and one `ModelRuntime` is shared by all children.
 - Agent discovery is synchronous and cached; no watchers.
+- Every run has a wall-clock timeout (30 minutes by default, `timeoutMs` per call or task).
+- Abort and timeout abort and dispose the child session even if the child does not cooperate.
+- Truncated, errored, aborted and empty terminal responses fail closed; transient intermediate errors do not poison a later success.
 
 ## Files
 

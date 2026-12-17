@@ -9,6 +9,7 @@ const THINKING_VALUES = ["off", "minimal", "low", "medium", "high", "xhigh"] as 
 const optionalString = (description: string) => Type.Optional(Type.String({ description }));
 const labelSchema = Type.Optional(Type.String({ minLength: 1, maxLength: 80, description: "Short display label for this child." }));
 const thinkingSchema = Type.Optional(Type.String({ enum: [...THINKING_VALUES], description: "Thinking level override." }));
+const timeoutSchema = Type.Optional(Type.Integer({ minimum: 1, description: "Wall-clock timeout in milliseconds." }));
 
 const TASK_ITEM = Type.Object({
 	agent: Type.String({ description: "Agent name to launch." }),
@@ -17,6 +18,7 @@ const TASK_ITEM = Type.Object({
 	model: optionalString("Model reference (provider/id, optionally :thinking)."),
 	thinking: thinkingSchema,
 	label: labelSchema,
+	timeoutMs: timeoutSchema,
 }, { additionalProperties: false });
 
 const PARAMETERS = Type.Object({
@@ -27,16 +29,18 @@ const PARAMETERS = Type.Object({
 	model: optionalString("Model reference for the child (provider/id, optionally :thinking)."),
 	thinking: thinkingSchema,
 	label: labelSchema,
+	timeoutMs: timeoutSchema,
 }, { additionalProperties: false });
 
 interface SubagentParams {
 	agent?: string;
 	task?: string;
-	tasks?: Array<{ agent: string; task: string; cwd?: string; model?: string; thinking?: ThinkingLevel; label?: string }>;
+	tasks?: Array<{ agent: string; task: string; cwd?: string; model?: string; thinking?: ThinkingLevel; label?: string; timeoutMs?: number }>;
 	cwd?: string;
 	model?: string;
 	thinking?: ThinkingLevel;
 	label?: string;
+	timeoutMs?: number;
 }
 
 function requestsFrom(params: SubagentParams): SubagentRequest[] {
@@ -51,6 +55,7 @@ function requestsFrom(params: SubagentParams): SubagentRequest[] {
 			...(task.model ? { model: task.model } : {}),
 			...(task.thinking ? { thinking: task.thinking } : {}),
 			...(task.label ? { label: task.label } : {}),
+			...(task.timeoutMs !== undefined ? { timeoutMs: task.timeoutMs } : {}),
 		}));
 	}
 	if (!params.agent || !params.task) throw new Error("subagent: pass agent and task, or a tasks array.");
@@ -61,6 +66,7 @@ function requestsFrom(params: SubagentParams): SubagentRequest[] {
 		...(params.model ? { model: params.model } : {}),
 		...(params.thinking ? { thinking: params.thinking } : {}),
 		...(params.label ? { label: params.label } : {}),
+		...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
 	}];
 }
 

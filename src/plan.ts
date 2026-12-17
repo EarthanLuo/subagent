@@ -18,6 +18,9 @@ function resolveCwd(inputCwd: string | undefined, parentCwd: string): string {
 export function planRun(profile: AgentProfile, request: SubagentRequest, options: Pick<RunOptions, "cwd" | "signal" | "parentModel" | "parentThinking">): LaunchPlan {
 	if (!request.task.trim()) throw new Error("subagent: task must not be empty.");
 	const cwd = resolveCwd(request.cwd, options.cwd);
+	if (request.timeoutMs !== undefined && (!Number.isInteger(request.timeoutMs) || request.timeoutMs < 1)) {
+		throw new Error("subagent: timeoutMs must be a positive integer.");
+	}
 	const model = request.model ?? profile.model;
 	const thinking = request.thinking ?? profile.thinking;
 	const plan: LaunchPlan = {

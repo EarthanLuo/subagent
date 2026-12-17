@@ -20,6 +20,7 @@ export interface SubagentRequest {
 	model?: string;
 	thinking?: ThinkingLevel;
 	label?: string;
+	timeoutMs?: number;
 }
 
 export interface ParentModel {
@@ -112,6 +113,7 @@ export interface ChildRunResult {
 	toolCalls: number;
 	durationMs: number;
 	aborted?: boolean;
+	timedOut?: boolean;
 }
 
 export interface RunOptions {
