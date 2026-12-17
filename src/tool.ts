@@ -172,6 +172,11 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 		name: "subagent",
 		label: "Subagent",
 		description: "Launch child agents on focused tasks. agent is a registered name or an inline agent definition { name, systemPrompt, tools?, model?, thinking?, readOnly?, inheritProjectContext? }. Blocks for the result by default; pass detached:true to return run ids immediately, then wait/status/steer/stop as needed.",
+		promptSnippet: "Launch child agents on focused tasks (single or parallel)",
+		promptGuidelines: [
+			"Use subagent for focused parallel or delegated work; define roles at runtime with subagent_agents({ define }) or pass inline agent definitions when needed.",
+			"For adaptive orchestration, launch with detached:true and compose with subagent_wait, subagent_status, subagent_steer and subagent_stop instead of fixed flows.",
+		],
 		parameters: PARAMETERS,
 		async execute(_toolCallId, rawParams, signal, onUpdate, ctx: ExtensionToolContext) {
 			try {
@@ -221,6 +226,10 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 		name: "subagent_agents",
 		label: "Subagent Agents",
 		description: "List available agents, define a named agent for this session, or remove a runtime-defined agent. This extension ships no default agents; the parent defines its own with define { name, systemPrompt, tools?, model?, thinking?, readOnly?, inheritProjectContext? }.",
+		promptSnippet: "List, define or remove runtime agents for subagent launches",
+		promptGuidelines: [
+			"This extension ships no default agents; define only the roles the task needs with subagent_agents({ define }).",
+		],
 		parameters: AGENTS_PARAMETERS,
 		async execute(_toolCallId, rawParams, _signal, _onUpdate, ctx: ExtensionToolContext) {
 			try {
@@ -260,6 +269,10 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 		name: "subagent_wait",
 		label: "Subagent Wait",
 		description: "Wait for selected runs (or all active runs) to finish; mode any returns when the first finishes. A timeout returns pending ids without stopping the runs.",
+		promptSnippet: "Wait for subagent runs to finish (all, any or with timeout)",
+		promptGuidelines: [
+			"Use subagent_wait only when the current turn needs the result; mode any returns as soon as the first selected run settles.",
+		],
 		parameters: WAIT_PARAMETERS,
 		async execute(_toolCallId, rawParams, signal) {
 			try {
@@ -288,6 +301,7 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 		name: "subagent_status",
 		label: "Subagent Status",
 		description: "Show in-memory state, current tool and partial output for run ids, or every retained run when ids is omitted.",
+		promptSnippet: "Show retained subagent runs, current tools and partial output",
 		parameters: STATUS_PARAMETERS,
 		async execute(_toolCallId, rawParams) {
 			try {
@@ -307,6 +321,7 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 		name: "subagent_steer",
 		label: "Subagent Steer",
 		description: "Send a steering message to a running child so it can adjust before finishing.",
+		promptSnippet: "Send steering instructions to a running subagent",
 		parameters: STEER_PARAMETERS,
 		async execute(_toolCallId, rawParams) {
 			try {
@@ -326,6 +341,7 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 		name: "subagent_stop",
 		label: "Subagent Stop",
 		description: "Stop selected runs, or every active run when ids is omitted.",
+		promptSnippet: "Stop selected subagent runs or all active runs",
 		parameters: STOP_PARAMETERS,
 		async execute(_toolCallId, rawParams) {
 			try {
