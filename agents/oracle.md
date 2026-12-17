@@ -3,6 +3,7 @@ name: oracle
 description: Second opinion that challenges assumptions without editing
 tools: read, grep, find, ls, bash
 thinking: high
+readOnly: true
 inheritProjectContext: true
 ---
 

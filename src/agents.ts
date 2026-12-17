@@ -68,6 +68,7 @@ export function parseAgentMarkdown(content: string, fallbackName: string, source
 		...(excludeRaw ? { excludeTools: parseList(excludeRaw) } : {}),
 		...(fields.get("model") ? { model: fields.get("model") } : {}),
 		...(thinking ? { thinking } : {}),
+		...(fields.get("readOnly") === "true" || fields.get("acceptanceRole") === "read-only" ? { readOnly: true } : {}),
 		inheritProjectContext: fields.get("inheritProjectContext") === "true",
 		source,
 		...(filePath ? { filePath } : {}),

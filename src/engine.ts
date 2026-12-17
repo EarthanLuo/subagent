@@ -1,11 +1,12 @@
 import { AgentRegistry, type AgentRegistryOptions } from "./agents.ts";
 import { PiSessionHost } from "./pi-host.ts";
-import { planRun } from "./plan.ts";
+import { planRun, PolicyError } from "./plan.ts";
 import type {
 	ChildMessage,
 	ChildRunResult,
 	ChildSession,
 	ChildSessionEvent,
+	RunErrorKind,
 	RunHandle,
 	RunOptions,
 	RunProgress,
@@ -61,10 +62,38 @@ function terminalError(messages: readonly ChildMessage[]): string | undefined {
 	return undefined;
 }
 
+function capText(text: string, max: number): { text: string; truncated: boolean } {
+	if (text.length <= max) return { text, truncated: false };
+	return {
+		text: `${text.slice(0, max)}\n…[truncated ${text.length - max} chars]`,
+		truncated: true,
+	};
+}
+
 const DEFAULT_TIMEOUT_MS = 30 * 60 * 1000;
+const DEFAULT_LAUNCH_TIMEOUT_MS = 60 * 1000;
+const DEFAULT_STALL_TIMEOUT_MS = 5 * 60 * 1000;
+const DEFAULT_MAX_CONCURRENT_RUNS = 8;
+const DEFAULT_MAX_TASK_CHARS = 100_000;
+const DEFAULT_MAX_OUTPUT_CHARS = 50_000;
+const DEFAULT_MAX_TURNS = 200;
+const DEFAULT_MAX_TOOL_CALLS = 1000;
 const MAX_RETAINED_RUNS = 200;
 
+function positive(value: number | undefined, fallback: number, name: string, integer = false): number {
+	const resolved = value ?? fallback;
+	if (!Number.isFinite(resolved) || resolved <= 0 || (integer && !Number.isInteger(resolved))) {
+		throw new Error(`${name} must be a positive${integer ? " integer" : " number"}.`);
+	}
+	return resolved;
+}
+
 interface InternalRunHandle extends RunHandle {
+	index: number;
+	options: RunOptions;
+	controller: AbortController;
+	resolve: (result: ChildRunResult) => void;
+	started: boolean;
 	session?: ChildSession;
 	cancel(reason?: string): void;
 }
@@ -95,6 +124,19 @@ export interface SubagentEngineOptions {
 	host?: SessionHost;
 	/** Default wall-clock timeout per child; override per request with timeoutMs. */
 	timeoutMs?: number;
+	launchTimeoutMs?: number;
+	stallTimeoutMs?: number;
+	maxConcurrentRuns?: number;
+	maxTaskChars?: number;
+	maxOutputChars?: number;
+	maxTurns?: number;
+	maxToolCalls?: number;
+	maxCost?: number;
+	/** Host policy, not exposed as tool input. Defaults to each call's cwd. */
+	allowedRoots?: string[];
+	allowedModels?: string[];
+	/** Force every child to exclude mutating tools. */
+	readOnly?: boolean;
 }
 
 export interface WaitOptions {
@@ -112,37 +154,71 @@ export class SubagentEngine {
 	readonly registry: AgentRegistry;
 	private readonly host: SessionHost;
 	private readonly timeoutMs: number;
+	private readonly launchTimeoutMs: number;
+	private readonly stallTimeoutMs: number;
+	private readonly maxConcurrentRuns: number;
+	private readonly maxTaskChars: number;
+	private readonly maxOutputChars: number;
+	private readonly maxTurns: number;
+	private readonly maxToolCalls: number;
+	private readonly maxCost: number | undefined;
+	private readonly allowedRoots: string[] | undefined;
+	private readonly allowedModels: string[] | undefined;
+	private readonly readOnly: boolean;
 	private readonly runs = new Map<string, InternalRunHandle>();
+	private readonly queue: InternalRunHandle[] = [];
+	private active = 0;
 	private sequence = 0;
 
 	constructor(options: SubagentEngineOptions = {}) {
 		this.registry = options.registry ?? new AgentRegistry(options.registryOptions);
 		this.host = options.host ?? new PiSessionHost();
-		this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+		this.timeoutMs = positive(options.timeoutMs, DEFAULT_TIMEOUT_MS, "timeoutMs");
+		this.launchTimeoutMs = positive(options.launchTimeoutMs, DEFAULT_LAUNCH_TIMEOUT_MS, "launchTimeoutMs");
+		this.stallTimeoutMs = positive(options.stallTimeoutMs, DEFAULT_STALL_TIMEOUT_MS, "stallTimeoutMs");
+		this.maxConcurrentRuns = positive(options.maxConcurrentRuns, DEFAULT_MAX_CONCURRENT_RUNS, "maxConcurrentRuns", true);
+		this.maxTaskChars = positive(options.maxTaskChars, DEFAULT_MAX_TASK_CHARS, "maxTaskChars", true);
+		this.maxOutputChars = positive(options.maxOutputChars, DEFAULT_MAX_OUTPUT_CHARS, "maxOutputChars", true);
+		this.maxTurns = positive(options.maxTurns, DEFAULT_MAX_TURNS, "maxTurns", true);
+		this.maxToolCalls = options.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS;
+		if (!Number.isInteger(this.maxToolCalls) || this.maxToolCalls < 0) throw new Error("maxToolCalls must be a non-negative integer.");
+		if (options.maxCost !== undefined) positive(options.maxCost, 0, "maxCost");
+		this.maxCost = options.maxCost;
+		this.allowedRoots = options.allowedRoots;
+		this.allowedModels = options.allowedModels;
+		this.readOnly = options.readOnly === true;
 	}
 
 	/** Start a child and return immediately; await handle.promise or use wait(). */
 	start(request: SubagentRequest, options: RunOptions, index = 0): RunHandle {
 		const id = `run-${(++this.sequence).toString(36)}`;
 		const controller = new AbortController();
+		let resolve!: (result: ChildRunResult) => void;
+		const promise = new Promise<ChildRunResult>((done) => {
+			resolve = done;
+		});
 		const label = request.label;
 		const handle = {
 			id,
 			request,
+			index,
+			options,
+			controller,
+			resolve,
+			started: false,
 			progress: {
 				index,
 				agent: request.agent,
 				...(label ? { label } : {}),
-				status: "running",
+				status: "queued",
 			} satisfies RunProgress,
-			promise: Promise.resolve({} as ChildRunResult),
-			cancel: (reason?: string) => {
-				if (handle.result) return;
-				controller.abort(reason instanceof Error ? reason : new Error(reason ?? "Subagent run was stopped."));
-			},
+			promise,
+			cancel: () => {},
 		} as InternalRunHandle;
-		handle.promise = this.execute(handle, index, request, options, controller);
+		handle.cancel = (reason?: string) => this.cancelHandle(handle, reason);
 		this.runs.set(id, handle);
+		this.queue.push(handle);
+		this.pump();
 		this.prune();
 		return handle;
 	}
@@ -210,6 +286,7 @@ export class SubagentEngine {
 		if (!message.trim()) throw new Error("subagent_steer: message must not be empty.");
 		const handle = this.requireHandle(id);
 		if (handle.result) throw new Error(`Run ${id} has already finished.`);
+		if (handle.progress.status === "queued") throw new Error(`Run ${id} is queued and not ready for steering yet.`);
 		if (!handle.session?.steer) throw new Error(`Run ${id} is not ready for steering yet.`);
 		await handle.session.steer(message);
 	}
@@ -227,7 +304,96 @@ export class SubagentEngine {
 		for (const handle of this.runs.values()) {
 			if (!handle.result) handle.cancel("Subagent engine disposed.");
 		}
+		this.queue.length = 0;
 		await this.host.disposeAll?.();
+	}
+
+	private pump(): void {
+		while (this.active < this.maxConcurrentRuns && this.queue.length > 0) {
+			const handle = this.queue.shift()!;
+			if (handle.result) continue;
+			this.launch(handle);
+		}
+	}
+
+	private launch(handle: InternalRunHandle): void {
+		handle.started = true;
+		this.active += 1;
+		handle.progress = { ...handle.progress, status: "running" };
+		void this.execute(handle).then(
+			(result) => {
+				handle.result = result;
+				handle.resolve(result);
+			},
+			(error: unknown) => {
+				const result = this.unexpectedResult(handle, error);
+				handle.result = result;
+				handle.resolve(result);
+			},
+		).finally(() => {
+			this.active -= 1;
+			this.pump();
+		});
+	}
+
+	private cancelHandle(handle: InternalRunHandle, reason?: string): void {
+		if (handle.result) return;
+		const error = reason instanceof Error ? reason : new Error(reason ?? "Subagent run was stopped.");
+		if (!handle.started) {
+			const index = this.queue.indexOf(handle);
+			if (index >= 0) this.queue.splice(index, 1);
+			const result = this.stoppedResult(handle, error.message);
+			handle.result = result;
+			handle.progress = {
+				index: handle.index,
+				agent: handle.request.agent,
+				...(handle.request.label ? { label: handle.request.label } : {}),
+				status: "failed",
+				error: error.message,
+				durationMs: 0,
+			};
+			handle.resolve(result);
+			return;
+		}
+		handle.controller.abort(error);
+	}
+
+	private stoppedResult(handle: InternalRunHandle, message: string): ChildRunResult {
+		return {
+			runId: handle.id,
+			index: handle.index,
+			agent: handle.request.agent,
+			task: handle.request.task,
+			...(handle.request.label ? { label: handle.request.label } : {}),
+			exitCode: 1,
+			output: "",
+			error: message,
+			errorKind: "aborted",
+			usage: emptyUsage(),
+			turns: 0,
+			toolCalls: 0,
+			durationMs: 0,
+			aborted: true,
+		};
+	}
+
+	private unexpectedResult(handle: InternalRunHandle, error: unknown): ChildRunResult {
+		const message = error instanceof Error ? error.message : String(error);
+		return {
+			runId: handle.id,
+			index: handle.index,
+			agent: handle.request.agent,
+			task: handle.request.task,
+			...(handle.request.label ? { label: handle.request.label } : {}),
+			exitCode: 1,
+			output: "",
+			error: message,
+			errorKind: "unknown",
+			usage: emptyUsage(),
+			turns: 0,
+			toolCalls: 0,
+			durationMs: 0,
+		};
 	}
 
 	private requireHandle(id: string): InternalRunHandle {
@@ -249,11 +415,14 @@ export class SubagentEngine {
 		const label = handle.request.label;
 		const error = result?.error ?? handle.progress.error;
 		const durationMs = result?.durationMs ?? handle.progress.durationMs;
+		const status = result
+			? (result.exitCode === 0 ? "completed" : "failed")
+			: handle.progress.status === "queued" ? "queued" : "running";
 		return {
 			runId: handle.id,
 			agent: handle.request.agent,
 			...(label ? { label } : {}),
-			status: result ? (result.exitCode === 0 ? "completed" : "failed") : "running",
+			status,
 			...(handle.progress.currentTool && !result ? { currentTool: handle.progress.currentTool } : {}),
 			...(handle.progress.output ? { output: handle.progress.output } : {}),
 			...(error ? { error } : {}),
@@ -269,13 +438,11 @@ export class SubagentEngine {
 		}
 	}
 
-	private async execute(
-		handle: InternalRunHandle,
-		index: number,
-		request: SubagentRequest,
-		options: RunOptions,
-		controller: AbortController,
-	): Promise<ChildRunResult> {
+	private async execute(handle: InternalRunHandle): Promise<ChildRunResult> {
+		const request = handle.request;
+		const options = handle.options;
+		const controller = handle.controller;
+		const index = handle.index;
 		const startedAt = Date.now();
 		const label = request.label;
 		const progress = (patch: Partial<RunProgress>): void => {
@@ -289,9 +456,14 @@ export class SubagentEngine {
 		let turns = 0;
 		let toolCalls = 0;
 		let output = "";
+		let outputTruncated = false;
 		let failure: string | undefined;
+		let errorKind: RunErrorKind | undefined;
+		let budgetError: string | undefined;
 		let aborted = false;
 		let timedOut = false;
+		let stalled = false;
+		let stage: "plan" | "open" | "prompt" = "plan";
 		const userSignal = options.signal;
 		const forwardAbort = () => controller.abort(userSignal?.reason ?? new Error("Subagent run was aborted."));
 		if (userSignal?.aborted) forwardAbort();
@@ -301,6 +473,20 @@ export class SubagentEngine {
 			timedOut = true;
 			controller.abort(new Error(`Subagent timed out after ${timeoutMs}ms.`));
 		}, timeoutMs);
+		let launchTimer: ReturnType<typeof setTimeout> | undefined;
+		let stallTimer: ReturnType<typeof setTimeout> | undefined;
+		const touchStall = (): void => {
+			if (stallTimer) clearTimeout(stallTimer);
+			stallTimer = setTimeout(() => {
+				stalled = true;
+				controller.abort(new Error(`Subagent stalled for ${this.stallTimeoutMs}ms without activity.`));
+			}, this.stallTimeoutMs);
+		};
+		const stopWithBudget = (message: string): void => {
+			if (budgetError) return;
+			budgetError = message;
+			controller.abort(new Error(message));
+		};
 		const onStop = (): void => {
 			void session?.abort().catch(() => {});
 		};
@@ -321,56 +507,122 @@ export class SubagentEngine {
 				signal: controller.signal,
 				parentModel: options.parentModel,
 				parentThinking: options.parentThinking,
+				allowedRoots: this.allowedRoots,
+				allowedModels: this.allowedModels,
+				maxTaskChars: this.maxTaskChars,
+				readOnly: this.readOnly,
 			});
 			progress({});
-			session = await this.host.open(plan);
+			stage = "open";
+			launchTimer = setTimeout(() => {
+				timedOut = true;
+				controller.abort(new Error(`Subagent launch timed out after ${this.launchTimeoutMs}ms.`));
+			}, this.launchTimeoutMs);
+			const opening = this.host.open(plan);
+			void opening.then(
+				(late) => {
+					if (controller.signal.aborted) void Promise.resolve(late.dispose()).catch(() => {});
+				},
+				() => {},
+			);
+			session = await Promise.race([opening, stopped]);
+			clearTimeout(launchTimer);
+			launchTimer = undefined;
 			handle.session = session;
 			if (controller.signal.aborted) throw abortError(controller.signal);
+			stage = "prompt";
+			touchStall();
 			unsubscribe = session.subscribe((event: ChildSessionEvent) => {
+				touchStall();
 				if (event.type === "tool_execution_start") {
 					toolCalls += 1;
+					if (toolCalls > this.maxToolCalls) {
+						stopWithBudget(`Subagent exceeded maxToolCalls (${this.maxToolCalls}).`);
+						return;
+					}
 					progress({ currentTool: event.toolName });
 					return;
 				}
 				if (event.type !== "message_end" || event.message?.role !== "assistant") return;
 				turns += 1;
+				if (turns > this.maxTurns) {
+					stopWithBudget(`Subagent exceeded maxTurns (${this.maxTurns}).`);
+					return;
+				}
 				addUsage(usage, event.message.usage);
+				if (this.maxCost !== undefined && usage.cost > this.maxCost) {
+					stopWithBudget(`Subagent exceeded maxCost ($${this.maxCost}).`);
+					return;
+				}
 				const text = messageText(event.message);
 				if (text.trim()) {
-					output = text;
-					progress({ output: text });
+					const capped = capText(text, this.maxOutputChars);
+					output = capped.text;
+					if (capped.truncated) outputTruncated = true;
+					progress({ output });
 				}
 			});
 			const prompt = session.prompt(request.task);
 			prompt.catch(() => {});
 			await Promise.race([prompt, stopped]);
 		} catch (error) {
-			failure ??= error instanceof Error ? error.message : String(error);
+			if (!failure) {
+				failure = error instanceof Error ? error.message : String(error);
+				errorKind = error instanceof PolicyError ? "policy" : stage === "plan" ? "validation" : "child";
+			}
 		} finally {
 			clearTimeout(timer);
+			if (launchTimer) clearTimeout(launchTimer);
+			if (stallTimer) clearTimeout(stallTimer);
 			userSignal?.removeEventListener("abort", forwardAbort);
 			if (onAbortRace) controller.signal.removeEventListener("abort", onAbortRace);
 			controller.signal.removeEventListener("abort", onStop);
-			if (controller.signal.aborted) {
+			if (budgetError) {
+				failure = budgetError;
+				errorKind = "budget";
+			} else if (stalled) {
 				failure = abortError(controller.signal).message;
-				aborted = !timedOut;
+				errorKind = "timeout";
+			} else if (timedOut) {
+				failure = abortError(controller.signal).message;
+				errorKind = "timeout";
+			} else if (controller.signal.aborted) {
+				failure = abortError(controller.signal).message;
+				aborted = true;
+				errorKind = "aborted";
 			}
 			unsubscribe?.();
 			if (session) {
 				const messages = session.messages;
 				const finalText = finalAssistantText(messages);
 				if (finalText || messages.length) output = finalText;
-				failure ??= terminalError(messages);
+				const capped = capText(output, this.maxOutputChars);
+				output = capped.text;
+				if (capped.truncated) outputTruncated = true;
+				if (!failure) {
+					const terminal = terminalError(messages);
+					if (terminal) {
+						failure = terminal;
+						errorKind = "child";
+					}
+				}
 				try {
 					await session.dispose();
 				} catch (error) {
-					failure ??= error instanceof Error ? error.message : String(error);
+					if (!failure) {
+						failure = error instanceof Error ? error.message : String(error);
+						errorKind = "child";
+					}
 				}
 				handle.session = undefined;
 			}
 		}
 
-		if (!failure && !output.trim()) failure = "Subagent returned no output.";
+		if (!failure && !output.trim()) {
+			failure = "Subagent returned no output.";
+			errorKind = "child";
+		}
+		if (failure && !errorKind) errorKind = "unknown";
 		const exitCode = failure ? 1 : 0;
 		const durationMs = Date.now() - startedAt;
 		const finalProgress: RunProgress = {
@@ -384,7 +636,7 @@ export class SubagentEngine {
 		};
 		handle.progress = finalProgress;
 		options.onProgress?.(finalProgress);
-		const result: ChildRunResult = {
+		return {
 			runId: handle.id,
 			index,
 			agent: request.agent,
@@ -394,6 +646,8 @@ export class SubagentEngine {
 			exitCode,
 			output,
 			...(failure ? { error: failure } : {}),
+			...(errorKind ? { errorKind } : {}),
+			...(outputTruncated ? { outputTruncated: true } : {}),
 			usage,
 			turns,
 			toolCalls,
@@ -401,7 +655,5 @@ export class SubagentEngine {
 			...(aborted ? { aborted: true } : {}),
 			...(timedOut ? { timedOut: true } : {}),
 		};
-		handle.result = result;
-		return result;
 	}
 }

@@ -3,6 +3,7 @@ name: reviewer
 description: Read-only review for correctness, tests, edge cases and simplicity
 tools: read, grep, find, ls, bash
 thinking: high
+readOnly: true
 inheritProjectContext: true
 ---
 

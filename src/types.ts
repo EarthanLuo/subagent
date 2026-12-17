@@ -8,6 +8,7 @@ export interface AgentProfile {
 	excludeTools?: string[];
 	model?: string;
 	thinking?: ThinkingLevel;
+	readOnly?: boolean;
 	inheritProjectContext: boolean;
 	source: "builtin" | "user" | "project";
 	filePath?: string;
@@ -93,12 +94,14 @@ export interface RunProgress {
 	index: number;
 	agent: string;
 	label?: string;
-	status: "running" | "completed" | "failed";
+	status: "queued" | "running" | "completed" | "failed";
 	currentTool?: string;
 	output?: string;
 	error?: string;
 	durationMs?: number;
 }
+
+export type RunErrorKind = "validation" | "policy" | "budget" | "timeout" | "aborted" | "child" | "unknown";
 
 export interface ChildRunResult {
 	runId: string;
@@ -114,6 +117,8 @@ export interface ChildRunResult {
 	turns: number;
 	toolCalls: number;
 	durationMs: number;
+	errorKind?: RunErrorKind;
+	outputTruncated?: boolean;
 	aborted?: boolean;
 	timedOut?: boolean;
 }
@@ -139,7 +144,7 @@ export interface RunStatus {
 	runId: string;
 	agent: string;
 	label?: string;
-	status: "running" | "completed" | "failed";
+	status: "queued" | "running" | "completed" | "failed";
 	currentTool?: string;
 	output?: string;
 	error?: string;

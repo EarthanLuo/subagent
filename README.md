@@ -23,9 +23,34 @@ subagent tool  +  wait / status / steer / stop tools
 - Session storage is in-memory, so there is no per-run disk I/O.
 - The Pi SDK is loaded lazily on the first launch and one `ModelRuntime` is shared by all children.
 - Agent discovery is synchronous and cached; no watchers.
-- Every run has a wall-clock timeout (30 minutes by default, `timeoutMs` per call or task).
+- Every run has a wall-clock timeout (30 minutes by default, `timeoutMs` per call or task), plus launch and stall timeouts.
 - Abort and timeout abort and dispose the child session even if the child does not cooperate.
 - Truncated, errored, aborted and empty terminal responses fail closed; transient intermediate errors do not poison a later success.
+
+## Stability and security policy
+
+Configure the engine, not the tool call, so the model cannot relax it:
+
+```ts
+new SubagentEngine({
+  allowedRoots: ["/path/to/project"], // cwd must resolve inside these roots
+  allowedModels: ["anthropic/*"],     // exact model or provider/*
+  readOnly: true,                     // strips bash/write/edit/apply_patch
+  maxConcurrentRuns: 8,               // excess runs queue
+  maxTaskChars: 100_000,
+  maxOutputChars: 50_000,
+  maxTurns: 200,
+  maxToolCalls: 1000,
+  maxCost: 5,
+  launchTimeoutMs: 60_000,
+  stallTimeoutMs: 300_000,
+});
+```
+
+- `allowedRoots` defaults to the call cwd and uses real paths, so `..` and symlinks cannot escape.
+- Agents can declare `readOnly: true` (or `acceptanceRole: read-only`) to strip mutating tools themselves.
+- Failures carry `errorKind`: `validation`, `policy`, `budget`, `timeout`, `aborted`, `child`, `unknown`.
+- `allowedRoots` and `readOnly` are policy constraints, not an OS sandbox: tools still run with the user's local permissions.
 
 ## Tool surface
 
