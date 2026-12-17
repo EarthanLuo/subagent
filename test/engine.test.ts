@@ -2,25 +2,26 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { AgentRegistry, parseAgentMarkdown } from "../src/agents.ts";
+import { AgentRegistry, parseAgentMarkdown, profileFromDefinition } from "../src/agents.ts";
 import { SubagentEngine } from "../src/engine.ts";
 import { planRun } from "../src/plan.ts";
 import type { ChildSession, ChildSessionEvent, LaunchPlan, SessionHost } from "../src/types.ts";
-
-const BUILTIN_DIR = fileURLToPath(new URL("../agents", import.meta.url));
 
 function tempDir(prefix: string): string {
 	return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
 function emptyRegistry(): AgentRegistry {
-	return new AgentRegistry({ builtinDir: BUILTIN_DIR, agentDir: tempDir("subagent-home-") });
+	const registry = new AgentRegistry({ agentDir: tempDir("subagent-home-") });
+	registry.define(profileFromDefinition({ name: "scout", systemPrompt: "scout prompt", tools: ["read", "bash"] }, "runtime"));
+	registry.define(profileFromDefinition({ name: "worker", systemPrompt: "worker prompt", tools: ["read", "edit"] }, "runtime"));
+	registry.define(profileFromDefinition({ name: "reviewer", systemPrompt: "reviewer prompt", tools: ["read"], readOnly: true }, "runtime"));
+	return registry;
 }
 
-function fakeProfile(overrides: Record<string, unknown> = {}) {
-	return parseAgentMarkdown("---\nname: test\ndescription: test agent\ntools: read, grep\nthinking: low\n---\n\nYou are a test agent.", "test", "builtin");
+function fakeProfile() {
+	return parseAgentMarkdown("---\nname: test\ndescription: test agent\ntools: read, grep\nthinking: low\n---\n\nYou are a test agent.", "test", "user");
 }
 
 class FakeSession implements ChildSession {
@@ -118,24 +119,24 @@ test("parses flat frontmatter, lists and prompt body", () => {
 	assert.equal(profile.systemPrompt, "Use the tools.");
 });
 
-test("discovers builtin and project agents with project precedence", () => {
+test("ships no default agents and resolves user, project and runtime precedence", () => {
 	const root = tempDir("subagent-agents-");
-	const builtin = path.join(root, "builtin");
 	const user = path.join(root, "user");
 	const project = path.join(root, "project");
-	fs.mkdirSync(builtin, { recursive: true });
 	fs.mkdirSync(path.join(user, "agents"), { recursive: true });
 	fs.mkdirSync(path.join(project, ".pi", "agents"), { recursive: true });
-	fs.writeFileSync(path.join(builtin, "worker.md"), "---\nname: worker\ndescription: builtin\n---\n\nbuiltin");
 	fs.writeFileSync(path.join(user, "agents", "mine.md"), "---\nname: mine\ndescription: user\n---\n\nuser");
-	fs.writeFileSync(path.join(project, ".pi", "agents", "worker.md"), "---\nname: worker\ndescription: project\n---\n\nproject");
-	const registry = new AgentRegistry({ builtinDir: builtin, agentDir: user });
-	const worker = registry.resolve("worker", project);
-	assert.equal(worker.description, "project");
-	assert.equal(worker.systemPrompt, "project");
+	fs.writeFileSync(path.join(user, "agents", "shared.md"), "---\nname: shared\ndescription: user\n---\n\nuser");
+	fs.writeFileSync(path.join(project, ".pi", "agents", "shared.md"), "---\nname: shared\ndescription: project\n---\n\nproject");
+	const registry = new AgentRegistry({ agentDir: user });
 	assert.equal(registry.resolve("mine", project).description, "user");
-	assert.deepEqual(registry.list(project).map((agent) => agent.name), ["mine", "worker"]);
-	assert.throws(() => registry.resolve("missing", project), /Available agents: mine, worker/);
+	assert.equal(registry.resolve("shared", project).description, "project");
+	registry.define(profileFromDefinition({ name: "shared", description: "runtime", systemPrompt: "runtime" }, "runtime"));
+	assert.equal(registry.resolve("shared", project).description, "runtime");
+	assert.deepEqual(registry.list(project).map((agent) => agent.name), ["mine", "shared"]);
+	assert.throws(() => registry.resolve("missing", project), /Available agents: mine, shared/);
+	const empty = new AgentRegistry({ agentDir: tempDir("subagent-empty-") });
+	assert.deepEqual(empty.list(tempDir("subagent-project-")), []);
 });
 
 test("planRun resolves cwd, agent defaults and request overrides", () => {
@@ -430,4 +431,23 @@ test("launch timeout disposes a late session and stall timeout stops idle child"
 	assert.equal(stalled!.errorKind, "timeout");
 	assert.match(stalled!.error!, /stalled for 15ms/);
 	assert.equal(stallHost.sessions[0]!.disposed, true);
+});
+
+test("parent can define named and inline agents at runtime", async () => {
+	const host = new FakeHost();
+	const engine = new SubagentEngine({ registry: new AgentRegistry({ agentDir: tempDir("subagent-home-") }), host });
+	const defined = engine.defineAgent({ name: "custom", description: "mine", systemPrompt: "custom prompt", tools: ["read"] });
+	assert.equal(defined.source, "runtime");
+	const [named] = await engine.runMany([{ agent: "custom", task: "inspect" }], { cwd: process.cwd() });
+	assert.equal(named!.exitCode, 0);
+	assert.equal(host.sessions[0]!.plan.agent.systemPrompt, "custom prompt");
+	const inlineProfile = profileFromDefinition({ name: "inline-only", systemPrompt: "inline prompt", readOnly: true }, "inline");
+	const [inline] = await engine.runMany([{ agent: "inline-only", task: "inspect", definition: inlineProfile }], { cwd: process.cwd() });
+	assert.equal(inline!.exitCode, 0);
+	assert.equal(host.sessions[1]!.plan.agent.source, "inline");
+	assert.equal(engine.removeAgent("custom"), true);
+	const [missing] = await engine.runMany([{ agent: "custom", task: "inspect" }], { cwd: process.cwd() });
+	assert.equal(missing!.errorKind, "validation");
+	assert.match(missing!.error!, /Use subagent_agents\(\{ define \}\) to define one/);
+	assert.throws(() => profileFromDefinition({ name: "bad", systemPrompt: "  " }, "inline"), /non-empty systemPrompt/);
 });

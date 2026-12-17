@@ -1,7 +1,8 @@
-import { AgentRegistry, type AgentRegistryOptions } from "./agents.ts";
+import { AgentRegistry, profileFromDefinition, type AgentDefinitionInput, type AgentRegistryOptions } from "./agents.ts";
 import { PiSessionHost } from "./pi-host.ts";
 import { planRun, PolicyError } from "./plan.ts";
 import type {
+	AgentProfile,
 	ChildMessage,
 	ChildRunResult,
 	ChildSession,
@@ -187,6 +188,17 @@ export class SubagentEngine {
 		this.allowedRoots = options.allowedRoots;
 		this.allowedModels = options.allowedModels;
 		this.readOnly = options.readOnly === true;
+	}
+
+	/** Register a named agent in this engine's memory for later launches. */
+	defineAgent(input: AgentDefinitionInput): AgentProfile {
+		const profile = profileFromDefinition(input, "runtime");
+		this.registry.define(profile);
+		return profile;
+	}
+
+	removeAgent(name: string): boolean {
+		return this.registry.remove(name);
 	}
 
 	/** Start a child and return immediately; await handle.promise or use wait(). */
@@ -501,7 +513,7 @@ export class SubagentEngine {
 
 		try {
 			if (controller.signal.aborted) throw abortError(controller.signal);
-			const profile = this.registry.resolve(request.agent, options.cwd);
+			const profile = request.definition ?? this.registry.resolve(request.agent, options.cwd);
 			const plan = planRun(profile, request, {
 				cwd: options.cwd,
 				signal: controller.signal,

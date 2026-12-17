@@ -1,11 +1,21 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { AgentProfile, ThinkingLevel } from "./types.ts";
 
 const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh"]);
-const PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+export interface AgentDefinitionInput {
+	name: string;
+	description?: string;
+	systemPrompt: string;
+	tools?: string[];
+	excludeTools?: string[];
+	model?: string;
+	thinking?: ThinkingLevel;
+	readOnly?: boolean;
+	inheritProjectContext?: boolean;
+}
 
 function parseList(raw: string): string[] {
 	const value = raw.trim();
@@ -75,6 +85,31 @@ export function parseAgentMarkdown(content: string, fallbackName: string, source
 	};
 }
 
+/** Build a validated profile from a runtime/inline definition. */
+export function profileFromDefinition(input: AgentDefinitionInput, source: "runtime" | "inline"): AgentProfile {
+	const name = input.name?.trim();
+	if (!name) throw new Error("subagent: agent definition requires a non-empty name.");
+	const systemPrompt = input.systemPrompt?.trim();
+	if (!systemPrompt) throw new Error(`subagent: agent '${name}' requires a non-empty systemPrompt.`);
+	if (input.thinking !== undefined && !THINKING_LEVELS.has(input.thinking)) {
+		throw new Error(`subagent: invalid thinking level '${String(input.thinking)}'.`);
+	}
+	const tools = input.tools?.map((tool) => tool.trim()).filter(Boolean);
+	const excludeTools = input.excludeTools?.map((tool) => tool.trim()).filter(Boolean);
+	return {
+		name,
+		description: input.description?.trim() ?? "",
+		systemPrompt,
+		...(tools?.length ? { tools } : {}),
+		...(excludeTools?.length ? { excludeTools } : {}),
+		...(input.model?.trim() ? { model: input.model.trim() } : {}),
+		...(input.thinking ? { thinking: input.thinking } : {}),
+		...(input.readOnly === true ? { readOnly: true } : {}),
+		inheritProjectContext: input.inheritProjectContext === true,
+		source,
+	};
+}
+
 function readAgentDir(dir: string, source: AgentProfile["source"], into: Map<string, AgentProfile>): void {
 	let entries: fs.Dirent[];
 	try {
@@ -95,20 +130,18 @@ function readAgentDir(dir: string, source: AgentProfile["source"], into: Map<str
 }
 
 export interface AgentRegistryOptions {
-	builtinDir?: string;
 	agentDir?: string;
 }
 
-/** Discovers builtin, user and project agents once per cwd; no watchers and no background rescans. */
+/** Discovers user/project markdown agents and runtime-defined agents; no bundled defaults. */
 export class AgentRegistry {
-	private readonly builtin: Map<string, AgentProfile> = new Map();
+	private readonly defined = new Map<string, AgentProfile>();
 	private readonly user: Map<string, AgentProfile> = new Map();
 	private readonly projectCache = new Map<string, Map<string, AgentProfile>>();
 	private readonly agentDir: string;
 
 	constructor(options: AgentRegistryOptions = {}) {
 		this.agentDir = options.agentDir ?? path.join(os.homedir(), ".pi", "agent");
-		readAgentDir(options.builtinDir ?? path.join(PACKAGE_ROOT, "agents"), "builtin", this.builtin);
 		readAgentDir(path.join(this.agentDir, "agents"), "user", this.user);
 	}
 
@@ -122,16 +155,24 @@ export class AgentRegistry {
 		return agents;
 	}
 
+	define(profile: AgentProfile): void {
+		this.defined.set(profile.name, profile);
+	}
+
+	remove(name: string): boolean {
+		return this.defined.delete(name.trim());
+	}
+
 	resolve(name: string, cwd: string): AgentProfile {
 		const key = name.trim();
-		const profile = this.projectAgents(cwd).get(key) ?? this.user.get(key) ?? this.builtin.get(key);
+		const profile = this.defined.get(key) ?? this.projectAgents(cwd).get(key) ?? this.user.get(key);
 		if (profile) return profile;
-		const available = [...new Set([...this.projectAgents(cwd).keys(), ...this.user.keys(), ...this.builtin.keys()])].sort();
-		throw new Error(`Unknown agent '${key}'. Available agents: ${available.join(", ") || "(none)"}.`);
+		const available = [...new Set([...this.defined.keys(), ...this.projectAgents(cwd).keys(), ...this.user.keys()])].sort();
+		throw new Error(`Unknown agent '${key}'. Available agents: ${available.join(", ") || "(none)"}. Use subagent_agents({ define }) to define one.`);
 	}
 
 	list(cwd: string): AgentProfile[] {
-		const merged = new Map<string, AgentProfile>([...this.builtin, ...this.user, ...this.projectAgents(cwd)]);
+		const merged = new Map<string, AgentProfile>([...this.user, ...this.projectAgents(cwd), ...this.defined]);
 		return [...merged.values()].sort((a, b) => a.name.localeCompare(b.name));
 	}
 }

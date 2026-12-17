@@ -10,7 +10,7 @@ subagent tool  +  wait / status / steer / stop tools
         └─ SubagentEngine (in-memory RunRegistry)
              ├─ start() / startMany()      return run handles immediately
              ├─ wait() / status() / steer() / stop()
-             ├─ AgentRegistry.resolve()    builtin + user + project markdown agents
+             ├─ AgentRegistry.resolve()    runtime + project/user markdown agents
              ├─ planRun()                  pure request → LaunchPlan
              ├─ SessionHost.open()         Pi AgentSession boundary
              │    └─ PiSessionHost         lazy SDK, shared ModelRuntime, in-memory session
@@ -22,6 +22,7 @@ subagent tool  +  wait / status / steer / stop tools
 - Foreground only. Results return through the tool call; no daemon, file watcher, polling loop, result files, or status scanner.
 - Session storage is in-memory, so there is no per-run disk I/O.
 - The Pi SDK is loaded lazily on the first launch and one `ModelRuntime` is shared by all children.
+- No bundled agents. The parent defines agents at runtime or reuses project/user markdown files.
 - Agent discovery is synchronous and cached; no watchers.
 - Every run has a wall-clock timeout (30 minutes by default, `timeoutMs` per call or task), plus launch and stall timeouts.
 - Abort and timeout abort and dispose the child session even if the child does not cooperate.
@@ -56,7 +57,8 @@ new SubagentEngine({
 
 | Tool | Purpose |
 |---|---|
-| `subagent` | Start one child or parallel `tasks`; blocks by default, `detached: true` returns run ids |
+| `subagent` | Start one child or parallel `tasks`; `agent` is a registered name or an inline definition; blocks by default, `detached: true` returns run ids |
+| `subagent_agents` | List agents, define a named runtime agent, or remove one |
 | `subagent_wait` | Wait for ids (or active runs), `mode: "all"` or `"any"`, optional `timeoutMs` |
 | `subagent_status` | Read in-memory state, current tool and partial output |
 | `subagent_steer` | Send a steering message to a running child |
@@ -72,19 +74,38 @@ Detached runs live in the parent process memory: they survive the tool call retu
 | `src/tool.ts` | `subagent` TypeBox schema, validation, result rendering |
 | `src/engine.ts` | single/parallel run lifecycle, progress, abort, usage |
 | `src/plan.ts` | pure `AgentProfile + request → LaunchPlan` |
-| `src/agents.ts` | markdown frontmatter parser and agent discovery |
+| `src/agents.ts` | runtime definitions and optional user/project markdown discovery |
 | `src/pi-host.ts` | Pi SDK adapter (`createAgentSession`) |
 | `src/types.ts` | shared engine types |
 
 ## Agent definitions
 
-Builtins live in `agents/` (`scout`, `worker`, `reviewer`, `oracle`, `delegate`). Custom agents are discovered from:
+The extension ships no default agents. The parent can define them at runtime:
 
-1. `<cwd>/.pi/agents/*.md` and `<cwd>/.agents/*.md` (project, highest priority)
-2. `~/.pi/agent/agents/*.md` (user)
-3. packaged `agents/*.md` (builtin)
+```ts
+subagent_agents({
+  define: {
+    name: "reviewer",
+    description: "Read-only review",
+    systemPrompt: "Review the diff for defects.",
+    tools: ["read", "grep", "find", "ls"],
+    readOnly: true,
+  },
+});
 
-Frontmatter keys: `name`, `description`, `model`, `thinking`, `tools`, `excludeTools`, `inheritProjectContext`. The markdown body is the child system prompt.
+subagent({ agent: "reviewer", task: "Review this change." });
+```
+
+Or pass an inline definition directly:
+
+```ts
+subagent({
+  agent: { name: "scout", systemPrompt: "Map the auth flow.", tools: ["read", "grep", "find", "ls"] },
+  task: "Find the auth entry points.",
+});
+```
+
+Named definitions live in session memory and are highest priority. Optional markdown files are also discovered from `<cwd>/.pi/agents/*.md` / `<cwd>/.agents/*.md` (project) and `~/.pi/agent/agents/*.md` (user). Frontmatter keys: `name`, `description`, `model`, `thinking`, `tools`, `excludeTools`, `readOnly`, `inheritProjectContext`; the body is the system prompt.
 
 ## Test and benchmark
 

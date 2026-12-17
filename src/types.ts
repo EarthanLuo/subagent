@@ -10,7 +10,7 @@ export interface AgentProfile {
 	thinking?: ThinkingLevel;
 	readOnly?: boolean;
 	inheritProjectContext: boolean;
-	source: "builtin" | "user" | "project";
+	source: "user" | "project" | "runtime" | "inline";
 	filePath?: string;
 }
 
@@ -22,6 +22,8 @@ export interface SubagentRequest {
 	thinking?: ThinkingLevel;
 	label?: string;
 	timeoutMs?: number;
+	/** Inline agent profile supplied by the parent instead of a registry lookup. */
+	definition?: AgentProfile;
 }
 
 export interface ParentModel {

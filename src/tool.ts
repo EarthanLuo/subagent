@@ -1,5 +1,6 @@
 import { Type } from "typebox";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import { profileFromDefinition, type AgentDefinitionInput } from "./agents.ts";
 import { SubagentEngine } from "./engine.ts";
 import { asThinkingLevel, parentModelOf } from "./plan.ts";
 import type { ChildRunResult, RunProgress, RunStatus, SubagentRequest, ThinkingLevel } from "./types.ts";
@@ -12,8 +13,30 @@ const thinkingSchema = Type.Optional(Type.String({ enum: [...THINKING_VALUES], d
 const timeoutSchema = Type.Optional(Type.Integer({ minimum: 1, description: "Wall-clock timeout in milliseconds." }));
 const idsSchema = Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1, description: "Run ids; omitted means active runs for wait/stop." }));
 
+const AGENT_DEFINITION = Type.Object({
+	name: Type.String({ minLength: 1, maxLength: 80, description: "Agent name." }),
+	description: optionalString("What this agent is for."),
+	systemPrompt: Type.String({ minLength: 1, description: "System prompt for the child." }),
+	tools: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Tool allowlist." })),
+	excludeTools: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Tool denylist." })),
+	model: optionalString("Model reference (provider/id, optionally :thinking)."),
+	thinking: thinkingSchema,
+	readOnly: Type.Optional(Type.Boolean({ description: "Exclude mutating tools such as bash/write/edit." })),
+	inheritProjectContext: Type.Optional(Type.Boolean({ description: "Load project context files into the child." })),
+}, { additionalProperties: false });
+
+const AGENT_REF = Type.Union([
+	Type.String({ minLength: 1, description: "Registered agent name." }),
+	AGENT_DEFINITION,
+]);
+
+const AGENTS_PARAMETERS = Type.Object({
+	define: Type.Optional(AGENT_DEFINITION),
+	remove: optionalString("Remove a runtime-defined agent by name."),
+}, { additionalProperties: false });
+
 const TASK_ITEM = Type.Object({
-	agent: Type.String({ description: "Agent name to launch." }),
+	agent: AGENT_REF,
 	task: Type.String({ description: "Complete task for the child; it starts with fresh context." }),
 	cwd: optionalString("Working directory for this child; defaults to the call cwd."),
 	model: optionalString("Model reference (provider/id, optionally :thinking)."),
@@ -23,7 +46,7 @@ const TASK_ITEM = Type.Object({
 }, { additionalProperties: false });
 
 const PARAMETERS = Type.Object({
-	agent: optionalString("Agent name; omit when passing tasks."),
+	agent: Type.Optional(AGENT_REF),
 	task: optionalString("Task for the child; omit when passing tasks."),
 	tasks: Type.Optional(Type.Array(TASK_ITEM, { minItems: 1, description: "Launch several children in parallel." })),
 	cwd: optionalString("Base working directory; defaults to the session cwd."),
@@ -54,10 +77,12 @@ const STOP_PARAMETERS = Type.Object({
 	reason: optionalString("Short reason shown in the stopped run error."),
 }, { additionalProperties: false });
 
+type AgentRef = string | AgentDefinitionInput;
+
 interface SubagentParams {
-	agent?: string;
+	agent?: AgentRef;
 	task?: string;
-	tasks?: Array<{ agent: string; task: string; cwd?: string; model?: string; thinking?: ThinkingLevel; label?: string; timeoutMs?: number }>;
+	tasks?: Array<{ agent: AgentRef; task: string; cwd?: string; model?: string; thinking?: ThinkingLevel; label?: string; timeoutMs?: number }>;
 	cwd?: string;
 	model?: string;
 	thinking?: ThinkingLevel;
@@ -66,14 +91,18 @@ interface SubagentParams {
 	detached?: boolean;
 }
 
+function requestFrom(agent: AgentRef, task: string, extras: Partial<SubagentRequest>): SubagentRequest {
+	if (typeof agent === "string") return { agent, task, ...extras };
+	const definition = profileFromDefinition(agent, "inline");
+	return { ...extras, agent: definition.name, task, definition };
+}
+
 function requestsFrom(params: SubagentParams): SubagentRequest[] {
 	if (params.tasks !== undefined) {
 		if (params.agent !== undefined || params.task !== undefined) {
 			throw new Error("subagent: omit top-level agent and task when passing tasks.");
 		}
-		return params.tasks.map((task) => ({
-			agent: task.agent,
-			task: task.task,
+		return params.tasks.map((task) => requestFrom(task.agent, task.task, {
 			...(task.cwd ? { cwd: task.cwd } : {}),
 			...(task.model ? { model: task.model } : {}),
 			...(task.thinking ? { thinking: task.thinking } : {}),
@@ -81,16 +110,14 @@ function requestsFrom(params: SubagentParams): SubagentRequest[] {
 			...(task.timeoutMs !== undefined ? { timeoutMs: task.timeoutMs } : {}),
 		}));
 	}
-	if (!params.agent || !params.task) throw new Error("subagent: pass agent and task, or a tasks array.");
-	return [{
-		agent: params.agent,
-		task: params.task,
+	if (params.agent === undefined || params.task === undefined) throw new Error("subagent: pass agent and task, or a tasks array.");
+	return [requestFrom(params.agent, params.task, {
 		...(params.cwd ? { cwd: params.cwd } : {}),
 		...(params.model ? { model: params.model } : {}),
 		...(params.thinking ? { thinking: params.thinking } : {}),
 		...(params.label ? { label: params.label } : {}),
 		...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
-	}];
+	})];
 }
 
 function progressText(states: readonly RunProgress[]): string {
@@ -143,7 +170,7 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 	register({
 		name: "subagent",
 		label: "Subagent",
-		description: "Launch child agents on focused tasks. Blocks for the result by default; pass detached:true to return run ids immediately, then wait/status/steer/stop as needed.",
+		description: "Launch child agents on focused tasks. agent is a registered name or an inline agent definition { name, systemPrompt, tools?, model?, thinking?, readOnly?, inheritProjectContext? }. Blocks for the result by default; pass detached:true to return run ids immediately, then wait/status/steer/stop as needed.",
 		parameters: PARAMETERS,
 		async execute(_toolCallId, rawParams, signal, onUpdate, ctx: ExtensionToolContext) {
 			try {
@@ -182,6 +209,45 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 					content: [{ type: "text", text: resultText(results) }],
 					details: { runIds: results.map((result) => result.runId), results },
 					...(allFailed ? { isError: true } : {}),
+				};
+			} catch (error) {
+				return errorResult(error);
+			}
+		},
+	});
+
+	register({
+		name: "subagent_agents",
+		label: "Subagent Agents",
+		description: "List available agents, define a named agent for this session, or remove a runtime-defined agent. This extension ships no default agents; the parent defines its own with define { name, systemPrompt, tools?, model?, thinking?, readOnly?, inheritProjectContext? }.",
+		parameters: AGENTS_PARAMETERS,
+		async execute(_toolCallId, rawParams, _signal, _onUpdate, ctx: ExtensionToolContext) {
+			try {
+				const params = rawParams as { define?: AgentDefinitionInput; remove?: string };
+				if (params.define !== undefined && params.remove !== undefined) {
+					throw new Error("subagent_agents: pass either define or remove, not both.");
+				}
+				if (params.define !== undefined) {
+					const profile = engine.defineAgent(params.define);
+					return {
+						content: [{ type: "text", text: `Defined agent '${profile.name}'.` }],
+						details: { agent: profile },
+					};
+				}
+				if (params.remove !== undefined) {
+					if (!engine.removeAgent(params.remove)) throw new Error(`No runtime-defined agent '${params.remove}'.`);
+					return {
+						content: [{ type: "text", text: `Removed agent '${params.remove}'.` }],
+						details: { removed: params.remove },
+					};
+				}
+				const agents = engine.registry.list(ctx.cwd);
+				const text = agents.length === 0
+					? "No agents defined. Use subagent_agents({ define: { name, systemPrompt, ... } }) or pass an inline agent definition to subagent."
+					: agents.map((agent) => `${agent.name} (${agent.source})${agent.description ? `: ${agent.description}` : ""}`).join("\n");
+				return {
+					content: [{ type: "text", text }],
+					details: { agents: agents.map((agent) => ({ name: agent.name, description: agent.description, source: agent.source })) },
 				};
 			} catch (error) {
 				return errorResult(error);
