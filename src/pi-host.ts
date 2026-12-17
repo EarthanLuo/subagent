@@ -96,6 +96,7 @@ export class PiSessionHost implements SessionHost {
 				return session.messages ?? [];
 			},
 			prompt: (text) => session.prompt(text),
+			steer: (text) => session.steer(text),
 			subscribe: (listener) => session.subscribe((event: unknown) => listener(event as ChildSessionEvent)),
 			abort: () => session.abort(),
 			dispose: async () => {

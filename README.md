@@ -5,17 +5,20 @@ Minimal rebuild of the `pi-subagents` runtime core. It keeps one capability: lau
 ## Architecture
 
 ```text
-subagent tool
+subagent tool  +  wait / status / steer / stop tools
    └─ requestsFrom(params)
-        └─ SubagentEngine.runMany()
-             ├─ AgentRegistry.resolve()   builtin + user + project markdown agents
-             ├─ planRun()                 pure request → LaunchPlan
-             ├─ SessionHost.open()        Pi AgentSession boundary
-             │    └─ PiSessionHost        lazy SDK, shared ModelRuntime, in-memory session
-             └─ SingleResult              output + usage + error + duration
+        └─ SubagentEngine (in-memory RunRegistry)
+             ├─ start() / startMany()      return run handles immediately
+             ├─ wait() / status() / steer() / stop()
+             ├─ AgentRegistry.resolve()    builtin + user + project markdown agents
+             ├─ planRun()                  pure request → LaunchPlan
+             ├─ SessionHost.open()         Pi AgentSession boundary
+             │    └─ PiSessionHost         lazy SDK, shared ModelRuntime, in-memory session
+             └─ ChildRunResult             output + usage + error + duration
 ```
 
-- One request = one child `AgentSession`; parallel tasks are just `runMany`.
+- One request = one child `AgentSession`; the parent composes orchestration by choosing start/wait/status/steer/stop calls.
+- No fixed chain or workflow DSL. Runs can be started detached and composed adaptively from their results.
 - Foreground only. Results return through the tool call; no daemon, file watcher, polling loop, result files, or status scanner.
 - Session storage is in-memory, so there is no per-run disk I/O.
 - The Pi SDK is loaded lazily on the first launch and one `ModelRuntime` is shared by all children.
@@ -23,6 +26,18 @@ subagent tool
 - Every run has a wall-clock timeout (30 minutes by default, `timeoutMs` per call or task).
 - Abort and timeout abort and dispose the child session even if the child does not cooperate.
 - Truncated, errored, aborted and empty terminal responses fail closed; transient intermediate errors do not poison a later success.
+
+## Tool surface
+
+| Tool | Purpose |
+|---|---|
+| `subagent` | Start one child or parallel `tasks`; blocks by default, `detached: true` returns run ids |
+| `subagent_wait` | Wait for ids (or active runs), `mode: "all"` or `"any"`, optional `timeoutMs` |
+| `subagent_status` | Read in-memory state, current tool and partial output |
+| `subagent_steer` | Send a steering message to a running child |
+| `subagent_stop` | Stop selected runs or all active runs |
+
+Detached runs live in the parent process memory: they survive the tool call returning, but not the extension/session shutting down.
 
 ## Files
 

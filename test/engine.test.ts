@@ -32,6 +32,7 @@ class FakeSession implements ChildSession {
 	disposed = false;
 	aborted = false;
 	promptCalls = 0;
+	steers: string[] = [];
 
 	constructor(plan: LaunchPlan, sessionId: string) {
 		this.plan = plan;
@@ -73,6 +74,10 @@ class FakeSession implements ChildSession {
 		};
 		this.messages.push(message);
 		this.emit({ type: "message_end", message });
+	}
+
+	async steer(text: string): Promise<void> {
+		this.steers.push(text);
 	}
 
 	async abort(): Promise<void> {
@@ -267,4 +272,68 @@ test("rejects truncated responses and accepts a successful retry", async () => {
 	const [retried] = await engine.runMany([{ agent: "scout", task: "retry" }], { cwd: process.cwd() });
 	assert.equal(retried!.exitCode, 0);
 	assert.equal(retried!.output, "done:retry");
+});
+
+test("detached run exposes status, wait and completion", async () => {
+	const host = new FakeHost();
+	const engine = new SubagentEngine({ registry: emptyRegistry(), host });
+	const handle = engine.start({ agent: "scout", task: "slow dynamic", label: "A" }, { cwd: process.cwd() });
+	assert.match(handle.id, /^run-/);
+	await new Promise((resolve) => setImmediate(resolve));
+	const running = engine.status([handle.id])[0]!;
+	assert.equal(running.status, "running");
+	assert.equal(running.currentTool, "read");
+	const outcome = await engine.wait([handle.id], { timeoutMs: 1000 });
+	assert.equal(outcome.completed.length, 1);
+	assert.equal(outcome.completed[0]!.runId, handle.id);
+	assert.equal(outcome.completed[0]!.output, "done:slow dynamic");
+	assert.deepEqual(outcome.pending, []);
+	assert.equal(engine.status([handle.id])[0]!.status, "completed");
+});
+
+test("wait any returns early while other runs remain pending", async () => {
+	const host = new FakeHost();
+	const engine = new SubagentEngine({ registry: emptyRegistry(), host });
+	const slow = engine.start({ agent: "scout", task: "slow" }, { cwd: process.cwd() });
+	const fast = engine.start({ agent: "worker", task: "fast" }, { cwd: process.cwd() });
+	const outcome = await engine.wait([slow.id, fast.id], { mode: "any", timeoutMs: 1000 });
+	assert.deepEqual(outcome.completed.map((result) => result.runId), [fast.id]);
+	assert.deepEqual(outcome.pending, [slow.id]);
+	const rest = await engine.wait([slow.id], { timeoutMs: 1000 });
+	assert.equal(rest.completed[0]!.runId, slow.id);
+});
+
+test("steer reaches a running child and stop aborts it cleanly", async () => {
+	const host = new FakeHost();
+	const engine = new SubagentEngine({ registry: emptyRegistry(), host });
+	const interactive = engine.start({ agent: "worker", task: "slow work" }, { cwd: process.cwd() });
+	await new Promise((resolve) => setImmediate(resolve));
+	await engine.steer(interactive.id, "focus on tests");
+	assert.deepEqual(host.sessions[0]!.steers, ["focus on tests"]);
+	await engine.wait([interactive.id], { timeoutMs: 1000 });
+
+	const hanging = engine.start({ agent: "scout", task: "hang" }, { cwd: process.cwd() });
+	await new Promise((resolve) => setImmediate(resolve));
+	engine.stop([hanging.id], "changed plan");
+	const stopped = await engine.wait([hanging.id], { timeoutMs: 1000 });
+	assert.equal(stopped.completed[0]!.exitCode, 1);
+	assert.equal(stopped.completed[0]!.aborted, true);
+	assert.match(stopped.completed[0]!.error!, /changed plan/);
+	assert.equal(host.sessions[1]!.aborted, true);
+	assert.equal(host.sessions[1]!.disposed, true);
+});
+
+test("wait timeout does not stop runs and unknown ids fail closed", async () => {
+	const host = new FakeHost();
+	const engine = new SubagentEngine({ registry: emptyRegistry(), host });
+	const hanging = engine.start({ agent: "scout", task: "hang" }, { cwd: process.cwd() });
+	const window = await engine.wait([hanging.id], { timeoutMs: 10 });
+	assert.equal(window.timedOut, true);
+	assert.deepEqual(window.pending, [hanging.id]);
+	assert.deepEqual(window.completed, []);
+	engine.stop([hanging.id]);
+	await engine.wait([hanging.id], { timeoutMs: 1000 });
+	assert.throws(() => engine.status(["missing"]), /Unknown run id/);
+	assert.throws(() => engine.stop(["missing"]), /Unknown run id/);
+	await assert.rejects(engine.steer("missing", "x"), /Unknown run id/);
 });

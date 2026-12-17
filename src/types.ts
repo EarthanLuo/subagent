@@ -70,6 +70,7 @@ export interface ChildSession {
 	readonly sessionId: string;
 	readonly messages: readonly ChildMessage[];
 	prompt(text: string): Promise<void>;
+	steer?(text: string): Promise<void>;
 	subscribe(listener: (event: ChildSessionEvent) => void): () => void;
 	abort(): Promise<void>;
 	dispose(): Promise<void> | void;
@@ -100,6 +101,7 @@ export interface RunProgress {
 }
 
 export interface ChildRunResult {
+	runId: string;
 	index: number;
 	agent: string;
 	task: string;
@@ -123,4 +125,30 @@ export interface RunOptions {
 	parentThinking?: ThinkingLevel;
 	onProgress?: (progress: RunProgress) => void;
 	onUpdate?: (results: RunProgress[]) => void;
+}
+
+export interface RunHandle {
+	id: string;
+	request: SubagentRequest;
+	progress: RunProgress;
+	promise: Promise<ChildRunResult>;
+	result?: ChildRunResult;
+}
+
+export interface RunStatus {
+	runId: string;
+	agent: string;
+	label?: string;
+	status: "running" | "completed" | "failed";
+	currentTool?: string;
+	output?: string;
+	error?: string;
+	durationMs?: number;
+}
+
+export interface WaitOutcome {
+	completed: ChildRunResult[];
+	pending: string[];
+	timedOut: boolean;
+	cancelled?: boolean;
 }
