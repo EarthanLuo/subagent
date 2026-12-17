@@ -95,6 +95,7 @@ interface InternalRunHandle extends RunHandle {
 	controller: AbortController;
 	resolve: (result: ChildRunResult) => void;
 	started: boolean;
+	startedAt: number;
 	session?: ChildSession;
 	cancel(reason?: string): void;
 }
@@ -218,6 +219,7 @@ export class SubagentEngine {
 			controller,
 			resolve,
 			started: false,
+			startedAt: Date.now(),
 			progress: {
 				index,
 				agent: request.agent,
@@ -330,6 +332,7 @@ export class SubagentEngine {
 
 	private launch(handle: InternalRunHandle): void {
 		handle.started = true;
+		handle.startedAt = Date.now();
 		this.active += 1;
 		handle.progress = { ...handle.progress, status: "running" };
 		void this.execute(handle).then(
@@ -434,10 +437,14 @@ export class SubagentEngine {
 			runId: handle.id,
 			agent: handle.request.agent,
 			...(label ? { label } : {}),
+			task: handle.request.task,
+			startedAt: handle.startedAt,
 			status,
 			...(handle.progress.currentTool && !result ? { currentTool: handle.progress.currentTool } : {}),
 			...(handle.progress.output ? { output: handle.progress.output } : {}),
 			...(error ? { error } : {}),
+			...(result?.errorKind ? { errorKind: result.errorKind } : {}),
+			...(result ? { turns: result.turns, toolCalls: result.toolCalls, cost: result.usage.cost } : {}),
 			...(durationMs !== undefined ? { durationMs } : {}),
 		};
 	}

@@ -146,10 +146,16 @@ export interface RunStatus {
 	runId: string;
 	agent: string;
 	label?: string;
+	task: string;
+	startedAt: number;
 	status: "queued" | "running" | "completed" | "failed";
 	currentTool?: string;
 	output?: string;
 	error?: string;
+	errorKind?: RunErrorKind;
+	turns?: number;
+	toolCalls?: number;
+	cost?: number;
 	durationMs?: number;
 }
 

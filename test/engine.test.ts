@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { AgentRegistry, parseAgentMarkdown, profileFromDefinition } from "../src/agents.ts";
 import { SubagentEngine } from "../src/engine.ts";
 import { planRun } from "../src/plan.ts";
+import { registerSubagentTui } from "../src/tui.ts";
 import type { ChildSession, ChildSessionEvent, LaunchPlan, SessionHost } from "../src/types.ts";
 
 function tempDir(prefix: string): string {
@@ -450,4 +451,50 @@ test("parent can define named and inline agents at runtime", async () => {
 	assert.equal(missing!.errorKind, "validation");
 	assert.match(missing!.error!, /Use subagent_agents\(\{ define \}\) to define one/);
 	assert.throws(() => profileFromDefinition({ name: "bad", systemPrompt: "  " }, "inline"), /non-empty systemPrompt/);
+});
+
+test("tui shows active runs, footer status and manual details", async () => {
+	const engine = new SubagentEngine({ registry: emptyRegistry(), host: new FakeHost() });
+	const handlers = new Map<string, (...args: any[]) => any>();
+	const commands = new Map<string, { handler: (...args: any[]) => any }>();
+	const pi = {
+		on: (event: string, handler: (...args: any[]) => any) => handlers.set(event, handler),
+		registerCommand: (name: string, options: { handler: (...args: any[]) => any }) => commands.set(name, options),
+	};
+	const widgets: Array<{ key: string; content: unknown }> = [];
+	const statuses: Array<{ key: string; text: string | undefined }> = [];
+	const notifications: Array<{ message: string; type: string }> = [];
+	const ctx = {
+		mode: "tui",
+		hasUI: true,
+		cwd: process.cwd(),
+		ui: {
+			theme: { fg: (_color: string, text: string) => text },
+			setWidget: (key: string, content: unknown) => widgets.push({ key, content }),
+			setStatus: (key: string, text: string | undefined) => statuses.push({ key, text }),
+			notify: (message: string, type: string) => notifications.push({ message, type }),
+		},
+	};
+	registerSubagentTui(pi as any, engine);
+	await handlers.get("session_start")!({}, ctx);
+	const handle = engine.start({ agent: "scout", task: "hang tui", label: "TUI" }, { cwd: process.cwd() });
+	await new Promise((resolve) => setTimeout(resolve, 320));
+	const activeWidget = [...widgets].reverse().find((entry) => entry.key === "subagent-engine" && entry.content !== undefined);
+	assert.ok(Array.isArray(activeWidget?.content));
+	const activeText = (activeWidget!.content as string[]).join("\n");
+	assert.match(activeText, new RegExp(handle.id));
+	assert.match(activeText, /running/);
+	assert.match(activeText, /tool:read/);
+	assert.ok(statuses.some((entry) => entry.text?.includes("1 running")));
+	engine.stop([handle.id], "done");
+	await engine.wait([handle.id], { timeoutMs: 1000 });
+	handlers.get("agent_end")!({}, ctx);
+	const doneWidget = [...widgets].reverse().find((entry) => entry.key === "subagent-engine" && entry.content !== undefined);
+	const doneText = (doneWidget!.content as string[]).join("\n");
+	assert.match(doneText, /failed/);
+	assert.match(doneText, /aborted/);
+	await commands.get("subagent-status")!.handler("", ctx);
+	assert.ok(notifications.some((entry) => entry.message.includes(handle.id) && entry.message.includes("usage:")));
+	handlers.get("session_shutdown")!({});
+	assert.equal(widgets.at(-1)?.content, undefined);
 });

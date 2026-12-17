@@ -3,6 +3,7 @@ import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-codi
 import { profileFromDefinition, type AgentDefinitionInput } from "./agents.ts";
 import { SubagentEngine } from "./engine.ts";
 import { asThinkingLevel, parentModelOf } from "./plan.ts";
+import { registerSubagentTui } from "./tui.ts";
 import type { ChildRunResult, RunProgress, RunStatus, SubagentRequest, ThinkingLevel } from "./types.ts";
 
 const THINKING_VALUES = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
@@ -340,6 +341,8 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 			}
 		},
 	});
+
+	registerSubagentTui(pi, engine);
 
 	pi.on("session_shutdown", async () => {
 		await engine.dispose();

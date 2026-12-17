@@ -65,6 +65,18 @@ new SubagentEngine({
 | `subagent_status` | Read in-memory state, current tool and partial output |
 | `subagent_steer` | Send a steering message to a running child |
 | `subagent_stop` | Stop selected runs or all active runs |
+| `/subagent-status` | Show detailed retained runs in the TUI |
+
+## TUI
+
+In interactive Pi sessions a live widget appears below the editor while runs are active or queued, and stays for 8 seconds after the last run settles. It shows:
+
+- run id, label/agent, queued/running/completed/failed state
+- current tool and elapsed time
+- task preview, partial output and classified errors
+- active run count in the footer status bar
+
+The `/subagent-status [runId]` command prints the detailed view including usage and error details.
 
 Detached runs live in the parent process memory: they survive the tool call returning, but not the extension/session shutting down.
 
@@ -76,6 +88,7 @@ Detached runs live in the parent process memory: they survive the tool call retu
 | `src/tool.ts` | `subagent` TypeBox schema, validation, result rendering |
 | `src/engine.ts` | single/parallel run lifecycle, progress, abort, usage |
 | `src/plan.ts` | pure `AgentProfile + request → LaunchPlan` |
+| `src/tui.ts` | live status widget, footer status and `/subagent-status` |
 | `src/agents.ts` | runtime definitions and optional user/project markdown discovery |
 | `src/pi-host.ts` | Pi SDK adapter (`createAgentSession`) |
 | `src/types.ts` | shared engine types |
