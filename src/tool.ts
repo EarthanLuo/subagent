@@ -1,16 +1,20 @@
 import { Type } from "typebox";
-import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
-import { profileFromDefinition, type AgentDefinitionInput } from "./agents.ts";
+import type { AgentToolUpdateCallback, ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
+import type { AgentDefinitionInput } from "./agents.ts";
 import { SubagentEngine } from "./engine.ts";
+import { formatModelList } from "./models.ts";
 import { asThinkingLevel, parentModelOf } from "./plan.ts";
+import { detachedRunSummary, requestsFrom, type SubagentParams } from "./requests.ts";
 import { registerSubagentTui } from "./tui.ts";
-import type { ChildRunResult, RunProgress, RunStatus, SubagentRequest, ThinkingLevel } from "./types.ts";
+import type { ChildRunResult, RunProgress, RunStatus } from "./types.ts";
 
-const THINKING_VALUES = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
+const THINKING_VALUES = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const EFFORT_VALUES = ["fast", "standard", "deep", "expert"] as const;
 
 const optionalString = (description: string) => Type.Optional(Type.String({ description }));
 const labelSchema = Type.Optional(Type.String({ minLength: 1, maxLength: 80, description: "Short display label for this child." }));
-const thinkingSchema = Type.Optional(Type.String({ enum: [...THINKING_VALUES], description: "Thinking level override." }));
+const thinkingSchema = Type.Optional(Type.String({ enum: [...THINKING_VALUES], description: "Thinking level; must be supported by the chosen model." }));
+const effortSchema = Type.Optional(Type.String({ enum: [...EFFORT_VALUES], description: "Task tier chosen by the parent: fast lookup, standard regular dev, deep complex debugging, expert high-risk design. Requires exact model ('provider/id') and thinking." }));
 const timeoutSchema = Type.Optional(Type.Integer({ minimum: 1, description: "Wall-clock timeout in milliseconds." }));
 const idsSchema = Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1, description: "Run ids; omitted means active runs for wait/stop." }));
 
@@ -42,6 +46,7 @@ const TASK_ITEM = Type.Object({
 	cwd: optionalString("Working directory for this child; defaults to the call cwd."),
 	model: optionalString("Model reference (provider/id, optionally :thinking)."),
 	thinking: thinkingSchema,
+	effort: effortSchema,
 	label: labelSchema,
 	timeoutMs: timeoutSchema,
 }, { additionalProperties: false });
@@ -49,13 +54,19 @@ const TASK_ITEM = Type.Object({
 const PARAMETERS = Type.Object({
 	agent: Type.Optional(AGENT_REF),
 	task: optionalString("Task for the child; omit when passing tasks."),
-	tasks: Type.Optional(Type.Array(TASK_ITEM, { minItems: 1, description: "Launch several children in parallel." })),
+	tasks: Type.Optional(Type.Array(TASK_ITEM, { minItems: 1, description: "Launch several children in parallel; set effort on each task, not at the top level." })),
 	cwd: optionalString("Base working directory; defaults to the session cwd."),
-	model: optionalString("Model reference for the child (provider/id, optionally :thinking)."),
+	model: optionalString("Model reference (provider/id, optionally :thinking)."),
 	thinking: thinkingSchema,
+	effort: effortSchema,
 	label: labelSchema,
 	timeoutMs: timeoutSchema,
 	detached: Type.Optional(Type.Boolean({ description: "Return run ids immediately instead of waiting; use the run control tools afterwards." })),
+}, { additionalProperties: false });
+
+const MODELS_PARAMETERS = Type.Object({
+	provider: optionalString("Exact provider id filter."),
+	offset: Type.Optional(Type.Integer({ minimum: 0, description: "Zero-based result offset for paging (max 50 models per page)." })),
 }, { additionalProperties: false });
 
 const WAIT_PARAMETERS = Type.Object({
@@ -77,49 +88,6 @@ const STOP_PARAMETERS = Type.Object({
 	ids: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1, description: "Run ids; omit to stop all active runs." })),
 	reason: optionalString("Short reason shown in the stopped run error."),
 }, { additionalProperties: false });
-
-type AgentRef = string | AgentDefinitionInput;
-
-interface SubagentParams {
-	agent?: AgentRef;
-	task?: string;
-	tasks?: Array<{ agent: AgentRef; task: string; cwd?: string; model?: string; thinking?: ThinkingLevel; label?: string; timeoutMs?: number }>;
-	cwd?: string;
-	model?: string;
-	thinking?: ThinkingLevel;
-	label?: string;
-	timeoutMs?: number;
-	detached?: boolean;
-}
-
-function requestFrom(agent: AgentRef, task: string, extras: Partial<SubagentRequest>): SubagentRequest {
-	if (typeof agent === "string") return { agent, task, ...extras };
-	const definition = profileFromDefinition(agent, "inline");
-	return { ...extras, agent: definition.name, task, definition };
-}
-
-function requestsFrom(params: SubagentParams): SubagentRequest[] {
-	if (params.tasks !== undefined) {
-		if (params.agent !== undefined || params.task !== undefined) {
-			throw new Error("subagent: omit top-level agent and task when passing tasks.");
-		}
-		return params.tasks.map((task) => requestFrom(task.agent, task.task, {
-			...(task.cwd ? { cwd: task.cwd } : {}),
-			...(task.model ? { model: task.model } : {}),
-			...(task.thinking ? { thinking: task.thinking } : {}),
-			...(task.label ? { label: task.label } : {}),
-			...(task.timeoutMs !== undefined ? { timeoutMs: task.timeoutMs } : {}),
-		}));
-	}
-	if (params.agent === undefined || params.task === undefined) throw new Error("subagent: pass agent and task, or a tasks array.");
-	return [requestFrom(params.agent, params.task, {
-		...(params.cwd ? { cwd: params.cwd } : {}),
-		...(params.model ? { model: params.model } : {}),
-		...(params.thinking ? { thinking: params.thinking } : {}),
-		...(params.label ? { label: params.label } : {}),
-		...(params.timeoutMs !== undefined ? { timeoutMs: params.timeoutMs } : {}),
-	})];
-}
 
 function progressText(states: readonly RunProgress[]): string {
 	if (states.length === 0) return "Starting subagent...";
@@ -149,6 +117,9 @@ function statusText(runs: readonly RunStatus[]): string {
 	return runs.map((run) => {
 		const name = run.label ?? run.agent;
 		const bits = [run.runId, name, run.status];
+		if (run.effort) bits.push(`effort:${run.effort}`);
+		if (run.model) bits.push(`model:${run.model}`);
+		if (run.thinking) bits.push(`thinking:${run.thinking}`);
 		if (run.currentTool) bits.push(`tool:${run.currentTool}`);
 		if (run.durationMs !== undefined) bits.push(`${run.durationMs}ms`);
 		if (run.error) bits.push(`error:${run.error}`);
@@ -171,14 +142,15 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 	register({
 		name: "subagent",
 		label: "Subagent",
-		description: "Launch child agents on focused tasks. agent is a registered name or an inline agent definition { name, systemPrompt, tools?, model?, thinking?, readOnly?, inheritProjectContext? }. Blocks for the result by default; pass detached:true to return run ids immediately, then wait/status/steer/stop as needed.",
+		description: "Launch child agents on focused tasks. agent is a registered name or inline { name, systemPrompt, tools?, model?, thinking?, readOnly?, inheritProjectContext? }. Blocks by default; detached:true returns run ids for wait/status/steer/stop.",
 		promptSnippet: "Launch child agents on focused tasks (single or parallel)",
 		promptGuidelines: [
 			"Use subagent for focused parallel or delegated work; define roles at runtime with subagent_agents({ define }) or pass inline agent definitions when needed.",
 			"For adaptive orchestration, launch with detached:true and compose with subagent_wait, subagent_status, subagent_steer and subagent_stop instead of fixed flows.",
+			"For effort tasks, call subagent_models on demand for real candidates, choose effort/model/thinking yourself, pass exact provider/id + thinking, and do not treat max support as strength.",
 		],
 		parameters: PARAMETERS,
-		async execute(_toolCallId, rawParams, signal, onUpdate, ctx: ExtensionToolContext) {
+		async execute(_toolCallId: string, rawParams: unknown, signal: AbortSignal | undefined, onUpdate: AgentToolUpdateCallback | undefined, ctx: ExtensionToolContext) {
 			try {
 				const params = rawParams as unknown as SubagentParams;
 				const requests = requestsFrom(params);
@@ -194,10 +166,13 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 				if (params.detached) {
 					const handles = engine.startMany(requests, baseOptions);
 					const runIds = handles.map((handle) => handle.id);
-					const lines = handles.map((handle) => `${handle.id}: ${handle.request.label ?? handle.request.agent}`);
+					const lines = handles.map((handle) => {
+						const trace = handle.request.effort ? ` [${handle.request.effort} ${handle.request.model ?? "-"} thinking:${handle.request.thinking ?? "-"}]` : "";
+						return `${handle.id}: ${handle.request.label ?? handle.request.agent}${trace}`;
+					});
 					return {
 						content: [{ type: "text", text: `Started ${handles.length} subagent run${handles.length === 1 ? "" : "s"}:\n${lines.join("\n")}` }],
-						details: { runIds, results: [] },
+						details: { runIds, runs: handles.map(detachedRunSummary), results: [] },
 					};
 				}
 				const results = await engine.runMany(requests, {
@@ -223,6 +198,39 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 	});
 
 	register({
+		name: "subagent_models",
+		label: "Subagent Models",
+		description: "Read-only list of chat models currently available to child subagents: provider/id, supported thinking levels, context window and $in/$out per 1M. Exact provider filter and offset paging (max 50/page). Shows configured credentials only, not permission/quota; real access is checked on the first request. No keys, URLs or chat requests.",
+		promptSnippet: "List available child models with thinking levels and reference prices",
+		promptGuidelines: [
+			"Use subagent_models on demand for real candidates. The list reflects configured credentials only; permission and quota are checked on the first request, so do not probe repeatedly.",
+		],
+		parameters: MODELS_PARAMETERS,
+		async execute(_toolCallId: string, rawParams: unknown, signal: AbortSignal | undefined) {
+			try {
+				const params = rawParams as { provider?: string; offset?: number };
+				if (params.provider !== undefined && !params.provider.trim()) {
+					throw new Error("subagent_models: provider must be a non-empty exact provider id.");
+				}
+				const page = await engine.listModels({
+					...(params.provider !== undefined ? { provider: params.provider } : {}),
+					...(params.offset !== undefined ? { offset: params.offset } : {}),
+					...(signal ? { signal } : {}),
+				});
+				const formatted = formatModelList(page, {
+					...(params.provider !== undefined ? { provider: params.provider } : {}),
+				});
+				return {
+					content: [{ type: "text", text: formatted.text }],
+					details: formatted.details,
+				};
+			} catch (error) {
+				return errorResult(error);
+			}
+		},
+	});
+
+	register({
 		name: "subagent_agents",
 		label: "Subagent Agents",
 		description: "List available agents, define a named agent for this session, or remove a runtime-defined agent. This extension ships no default agents; the parent defines its own with define { name, systemPrompt, tools?, model?, thinking?, readOnly?, inheritProjectContext? }.",
@@ -231,7 +239,7 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 			"This extension ships no default agents; define only the roles the task needs with subagent_agents({ define }).",
 		],
 		parameters: AGENTS_PARAMETERS,
-		async execute(_toolCallId, rawParams, _signal, _onUpdate, ctx: ExtensionToolContext) {
+		async execute(_toolCallId: string, rawParams: unknown, _signal: AbortSignal | undefined, _onUpdate: AgentToolUpdateCallback | undefined, ctx: ExtensionToolContext) {
 			try {
 				const params = rawParams as { define?: AgentDefinitionInput; remove?: string };
 				if (params.define !== undefined && params.remove !== undefined) {
@@ -274,7 +282,7 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 			"Use subagent_wait only when the current turn needs the result; mode any returns as soon as the first selected run settles.",
 		],
 		parameters: WAIT_PARAMETERS,
-		async execute(_toolCallId, rawParams, signal) {
+		async execute(_toolCallId: string, rawParams: unknown, signal: AbortSignal | undefined) {
 			try {
 				const params = rawParams as { ids?: string[]; mode?: "all" | "any"; timeoutMs?: number };
 				const outcome = await engine.wait(params.ids, {
@@ -303,7 +311,7 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 		description: "Show in-memory state, current tool and partial output for run ids, or every retained run when ids is omitted.",
 		promptSnippet: "Show retained subagent runs, current tools and partial output",
 		parameters: STATUS_PARAMETERS,
-		async execute(_toolCallId, rawParams) {
+		async execute(_toolCallId: string, rawParams: unknown) {
 			try {
 				const params = rawParams as { ids?: string[] };
 				const runs = engine.status(params.ids);
@@ -323,7 +331,7 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 		description: "Send a steering message to a running child so it can adjust before finishing.",
 		promptSnippet: "Send steering instructions to a running subagent",
 		parameters: STEER_PARAMETERS,
-		async execute(_toolCallId, rawParams) {
+		async execute(_toolCallId: string, rawParams: unknown) {
 			try {
 				const params = rawParams as { id: string; message: string };
 				await engine.steer(params.id, params.message);
@@ -343,7 +351,7 @@ export function registerSubagentTool(pi: ExtensionAPI, engine = new SubagentEngi
 		description: "Stop selected runs, or every active run when ids is omitted.",
 		promptSnippet: "Stop selected subagent runs or all active runs",
 		parameters: STOP_PARAMETERS,
-		async execute(_toolCallId, rawParams) {
+		async execute(_toolCallId: string, rawParams: unknown) {
 			try {
 				const params = rawParams as { ids?: string[]; reason?: string };
 				const runs = engine.stop(params.ids, params.reason);

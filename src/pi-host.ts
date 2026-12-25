@@ -1,3 +1,4 @@
+import { loadPiAiThinkingLevels, resolveExactEffortModel, type ModelRuntimeLike, type SupportedThinkingLevels } from "./models.ts";
 import type { ChildSession, ChildSessionEvent, LaunchPlan, SessionHost } from "./types.ts";
 
 type PiModule = any;
@@ -12,14 +13,37 @@ function loadPi(): Promise<PiModule> {
 
 /** One ModelRuntime is shared by every child in this parent process. */
 function getRuntime(pi: PiModule): Promise<any> {
-	sharedRuntime ??= pi.ModelRuntime.create().catch((error: unknown) => {
+	const runtime = sharedRuntime ?? pi.ModelRuntime.create().catch((error: unknown) => {
 		sharedRuntime = undefined;
 		throw error;
 	});
-	return sharedRuntime;
+	sharedRuntime = runtime;
+	return runtime;
 }
 
-function resolveModel(pi: PiModule, runtime: any, plan: LaunchPlan) {
+/** The same child ModelRuntime used by PiSessionHost launches, for read-only model listing. */
+export async function getChildModelRuntime(): Promise<ModelRuntimeLike> {
+	const pi = await loadPi();
+	return getRuntime(pi);
+}
+
+export interface PiHostDeps {
+	loadPi?: () => Promise<PiModule>;
+	runtime?: () => Promise<ModelRuntimeLike>;
+	supportedThinkingLevels?: SupportedThinkingLevels;
+}
+
+async function resolveModel(
+	pi: PiModule,
+	runtime: any,
+	plan: LaunchPlan,
+	supportedThinkingLevels?: SupportedThinkingLevels,
+) {
+	if (plan.effort) {
+		if (!supportedThinkingLevels) throw new Error("subagent: getSupportedThinkingLevels is unavailable for effort verification.");
+		const resolved = await resolveExactEffortModel(runtime, plan.model, plan.thinking, supportedThinkingLevels, plan.signal);
+		return { model: resolved.model, thinkingLevel: resolved.thinkingLevel };
+	}
 	if (plan.model) {
 		const resolved = pi.resolveCliModel({ cliModel: plan.model, modelRuntime: runtime });
 		if (resolved?.error) throw new Error(resolved.error);
@@ -46,11 +70,19 @@ function resolveModel(pi: PiModule, runtime: any, plan: LaunchPlan) {
  */
 export class PiSessionHost implements SessionHost {
 	private readonly live = new Set<ChildSession>();
+	private readonly deps: PiHostDeps;
+
+	constructor(deps: PiHostDeps = {}) {
+		this.deps = deps;
+	}
 
 	async open(plan: LaunchPlan): Promise<ChildSession> {
 		if (plan.signal?.aborted) throw plan.signal.reason instanceof Error ? plan.signal.reason : new Error("Subagent launch was aborted.");
-		const pi = await loadPi();
-		const runtime = await getRuntime(pi);
+		const pi = await (this.deps.loadPi ?? loadPi)();
+		const runtime = await (this.deps.runtime ? this.deps.runtime() : getRuntime(pi));
+		const supportedThinkingLevels = plan.effort
+			? this.deps.supportedThinkingLevels ?? await loadPiAiThinkingLevels()
+			: undefined;
 		const agentDir = pi.getAgentDir();
 		const settingsManager = pi.SettingsManager.create(plan.cwd, agentDir);
 		const resourceLoader = new pi.DefaultResourceLoader({
@@ -67,7 +99,7 @@ export class PiSessionHost implements SessionHost {
 		});
 		await resourceLoader.reload();
 
-		const { model, thinkingLevel } = resolveModel(pi, runtime, plan);
+		const { model, thinkingLevel } = await resolveModel(pi, runtime, plan, supportedThinkingLevels);
 		const { session } = await pi.createAgentSession({
 			cwd: plan.cwd,
 			agentDir,

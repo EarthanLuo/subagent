@@ -51,6 +51,7 @@ export function formatRunLines(
 		const elapsed = formatDuration(run.durationMs ?? (run.status === "queued" ? 0 : Math.max(0, now - run.startedAt)));
 		const name = run.label ?? run.agent;
 		const parts = [`${icon(run.status)} ${run.runId} ${name}`, run.status];
+		if (run.effort) parts.push(`effort:${run.effort}`);
 		if (run.status === "running" && run.currentTool) parts.push(`tool:${run.currentTool}`);
 		parts.push(elapsed);
 		if (run.status === "completed" && run.toolCalls !== undefined) parts.push(`${run.toolCalls} tools`);
@@ -59,6 +60,10 @@ export function formatRunLines(
 		if (run.task) lines.push(theme.fg("dim", `  task: ${oneLine(run.task, detailed ? 200 : 100)}`));
 		if (run.output && (run.status === "running" || detailed)) {
 			lines.push(theme.fg("dim", `  output: ${oneLine(run.output, detailed ? 300 : 100)}`));
+		}
+		if (detailed && (run.effort || run.model || run.thinking)) {
+			const selection = [run.effort, run.model, run.thinking ? `thinking:${run.thinking}` : undefined].filter(Boolean).join(" · ");
+			lines.push(theme.fg("dim", `  selection: ${selection}`));
 		}
 		if (run.error) {
 			lines.push(theme.fg("error", `  error: ${oneLine(run.error, detailed ? 300 : 120)}`));

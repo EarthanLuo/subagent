@@ -1,6 +1,13 @@
 import { AgentRegistry, profileFromDefinition, type AgentDefinitionInput, type AgentRegistryOptions } from "./agents.ts";
-import { PiSessionHost } from "./pi-host.ts";
-import { planRun, PolicyError } from "./plan.ts";
+import {
+	listAvailableModels,
+	loadPiAiThinkingLevels,
+	type ModelListPage,
+	type ModelRuntimeLike,
+	type SupportedThinkingLevels,
+} from "./models.ts";
+import { PiSessionHost, getChildModelRuntime } from "./pi-host.ts";
+import { effortTrace, planRun, PolicyError } from "./plan.ts";
 import type {
 	AgentProfile,
 	ChildMessage,
@@ -97,7 +104,7 @@ interface InternalRunHandle extends RunHandle {
 	started: boolean;
 	startedAt: number;
 	session?: ChildSession;
-	cancel(reason?: string): void;
+	cancel(reason?: string | Error): void;
 }
 
 async function raceWithTimeout(work: Promise<unknown>, timeoutMs: number, signal?: AbortSignal): Promise<"done" | "timeout" | "cancelled"> {
@@ -139,6 +146,10 @@ export interface SubagentEngineOptions {
 	allowedModels?: string[];
 	/** Force every child to exclude mutating tools. */
 	readOnly?: boolean;
+	/** Embedding/test seam; defaults to PiSessionHost's shared child ModelRuntime. */
+	modelRuntime?: () => Promise<ModelRuntimeLike>;
+	/** Embedding/test seam; defaults to Pi's getSupportedThinkingLevels. */
+	supportedThinkingLevels?: SupportedThinkingLevels;
 }
 
 export interface WaitOptions {
@@ -167,6 +178,8 @@ export class SubagentEngine {
 	private readonly allowedRoots: string[] | undefined;
 	private readonly allowedModels: string[] | undefined;
 	private readonly readOnly: boolean;
+	private readonly modelRuntime: (() => Promise<ModelRuntimeLike>) | undefined;
+	private readonly supportedThinkingLevels: SupportedThinkingLevels | undefined;
 	private readonly runs = new Map<string, InternalRunHandle>();
 	private readonly queue: InternalRunHandle[] = [];
 	private active = 0;
@@ -189,6 +202,38 @@ export class SubagentEngine {
 		this.allowedRoots = options.allowedRoots;
 		this.allowedModels = options.allowedModels;
 		this.readOnly = options.readOnly === true;
+		this.modelRuntime = options.modelRuntime;
+		this.supportedThinkingLevels = options.supportedThinkingLevels;
+	}
+
+	/** List current credential-ready chat models from the child runtime, filtered by allowedModels. */
+	async listModels(options: { provider?: string; offset?: number; signal?: AbortSignal } = {}): Promise<ModelListPage> {
+		let runtime: ModelRuntimeLike;
+		try {
+			runtime = await (this.modelRuntime ? this.modelRuntime() : getChildModelRuntime());
+		} catch (error) {
+			if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error("subagent_models: aborted.");
+			void error;
+			throw new Error("subagent_models: failed to initialize the child model runtime; check Pi configuration and retry. Credential details are not included.");
+		}
+		let supported: SupportedThinkingLevels;
+		if (this.supportedThinkingLevels) {
+			supported = this.supportedThinkingLevels;
+		} else {
+			try {
+				supported = await loadPiAiThinkingLevels();
+			} catch (error) {
+				if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error("subagent_models: aborted.");
+				void error;
+				throw new Error("subagent_models: failed to initialize Pi thinking-level support; check Pi installation and retry. Credential details are not included.");
+			}
+		}
+		return listAvailableModels(runtime, supported, {
+			...(options.provider !== undefined ? { provider: options.provider } : {}),
+			...(options.offset !== undefined ? { offset: options.offset } : {}),
+			...(options.signal ? { signal: options.signal } : {}),
+			...(this.allowedModels?.length ? { allowedModels: this.allowedModels } : {}),
+		});
 	}
 
 	/** Register a named agent in this engine's memory for later launches. */
@@ -224,12 +269,13 @@ export class SubagentEngine {
 				index,
 				agent: request.agent,
 				...(label ? { label } : {}),
+				...effortTrace(request),
 				status: "queued",
 			} satisfies RunProgress,
 			promise,
 			cancel: () => {},
 		} as InternalRunHandle;
-		handle.cancel = (reason?: string) => this.cancelHandle(handle, reason);
+		handle.cancel = (reason?: string | Error) => this.cancelHandle(handle, reason);
 		this.runs.set(id, handle);
 		this.queue.push(handle);
 		this.pump();
@@ -351,7 +397,7 @@ export class SubagentEngine {
 		});
 	}
 
-	private cancelHandle(handle: InternalRunHandle, reason?: string): void {
+	private cancelHandle(handle: InternalRunHandle, reason?: string | Error): void {
 		if (handle.result) return;
 		const error = reason instanceof Error ? reason : new Error(reason ?? "Subagent run was stopped.");
 		if (!handle.started) {
@@ -363,6 +409,7 @@ export class SubagentEngine {
 				index: handle.index,
 				agent: handle.request.agent,
 				...(handle.request.label ? { label: handle.request.label } : {}),
+				...effortTrace(handle.request),
 				status: "failed",
 				error: error.message,
 				durationMs: 0,
@@ -380,6 +427,7 @@ export class SubagentEngine {
 			agent: handle.request.agent,
 			task: handle.request.task,
 			...(handle.request.label ? { label: handle.request.label } : {}),
+			...effortTrace(handle.request),
 			exitCode: 1,
 			output: "",
 			error: message,
@@ -400,6 +448,7 @@ export class SubagentEngine {
 			agent: handle.request.agent,
 			task: handle.request.task,
 			...(handle.request.label ? { label: handle.request.label } : {}),
+			...effortTrace(handle.request),
 			exitCode: 1,
 			output: "",
 			error: message,
@@ -437,6 +486,7 @@ export class SubagentEngine {
 			runId: handle.id,
 			agent: handle.request.agent,
 			...(label ? { label } : {}),
+			...effortTrace(handle.request),
 			task: handle.request.task,
 			startedAt: handle.startedAt,
 			status,
@@ -648,6 +698,7 @@ export class SubagentEngine {
 			index,
 			agent: request.agent,
 			...(label ? { label } : {}),
+			...effortTrace(request),
 			status: exitCode === 0 ? "completed" : "failed",
 			...(output ? { output } : {}),
 			...(failure ? { error: failure } : {}),
@@ -661,6 +712,7 @@ export class SubagentEngine {
 			agent: request.agent,
 			task: request.task,
 			...(label ? { label } : {}),
+			...effortTrace(request),
 			...(session?.sessionId ? { sessionId: session.sessionId } : {}),
 			exitCode,
 			output,

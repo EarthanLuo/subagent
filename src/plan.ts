@@ -1,6 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AgentProfile, LaunchPlan, ParentModel, SubagentRequest, ThinkingLevel } from "./types.ts";
+import type { AgentProfile, EffortLevel, LaunchPlan, ParentModel, SubagentRequest, ThinkingLevel } from "./types.ts";
+
+export const EFFORT_LEVELS: readonly EffortLevel[] = ["fast", "standard", "deep", "expert"];
+export const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /** Tools that can mutate the workspace or run arbitrary commands. */
 export const MUTATING_TOOLS = ["bash", "write", "edit", "apply_patch", "multi_edit"] as const;
@@ -62,8 +65,47 @@ function effectiveModel(profile: AgentProfile, request: SubagentRequest, parentM
 	return explicit ?? (parentModel ? `${parentModel.provider}/${parentModel.id}` : undefined);
 }
 
-function modelAllowed(model: string, allowed: readonly string[]): boolean {
+export function modelAllowed(model: string, allowed: readonly string[]): boolean {
 	return allowed.some((pattern) => pattern.endsWith("/*") ? model.startsWith(pattern.slice(0, -1)) : model === pattern);
+}
+
+export function asEffortLevel(value: unknown): EffortLevel | undefined {
+	return EFFORT_LEVELS.includes(value as EffortLevel) ? value as EffortLevel : undefined;
+}
+
+/** Exact `provider/id` reference with no fuzzy matching or thinking suffix parsing. */
+export function isExactModelRef(value: string): boolean {
+	if (!value || value !== value.trim() || /\s/.test(value)) return false;
+	const slash = value.indexOf("/");
+	return slash > 0 && slash < value.length - 1;
+}
+
+export function effortTrace(request: { effort?: EffortLevel; model?: string; thinking?: ThinkingLevel }): { effort?: EffortLevel; model?: string; thinking?: ThinkingLevel } {
+	if (!request.effort) return {};
+	return {
+		effort: request.effort,
+		...(request.model ? { model: request.model } : {}),
+		...(request.thinking ? { thinking: request.thinking } : {}),
+	};
+}
+
+function validateEffortRequest(request: SubagentRequest): void {
+	if (request.effort === undefined) return;
+	if (!asEffortLevel(request.effort)) {
+		throw new Error(`subagent: invalid effort '${String(request.effort)}'. Use fast, standard, deep or expert.`);
+	}
+	const missing: string[] = [];
+	if (!request.model) missing.push("model (exact provider/id)");
+	if (!request.thinking) missing.push("thinking");
+	if (missing.length > 0) {
+		throw new Error(`subagent: effort '${request.effort}' requires explicit ${missing.join(" and ")}; role defaults are not used. Call subagent_models to list available provider/id models and supported thinking levels.`);
+	}
+	if (!isExactModelRef(request.model!)) {
+		throw new Error(`subagent: effort '${request.effort}' model '${request.model}' must be an exact complete provider/id. Call subagent_models to list available provider/id models.`);
+	}
+	if (!asThinkingLevel(request.thinking)) {
+		throw new Error(`subagent: effort '${request.effort}' has invalid thinking '${String(request.thinking)}'. Use one of ${THINKING_LEVELS.join(", ")} from subagent_models.`);
+	}
 }
 
 /** Pure request planning: no process state, no SDK calls. */
@@ -75,6 +117,7 @@ export function planRun(profile: AgentProfile, request: SubagentRequest, options
 	if (request.timeoutMs !== undefined && (!Number.isInteger(request.timeoutMs) || request.timeoutMs < 1)) {
 		throw new Error("subagent: timeoutMs must be a positive integer.");
 	}
+	validateEffortRequest(request);
 	const cwd = resolveCwd(request.cwd, options.cwd, options.allowedRoots ?? [options.cwd]);
 	const model = request.model ?? profile.model;
 	const thinking = request.thinking ?? profile.thinking;
@@ -103,6 +146,7 @@ export function planRun(profile: AgentProfile, request: SubagentRequest, options
 	if (excluded.size > 0) plan.excludeTools = [...excluded];
 	if (model) plan.model = model;
 	if (thinking) plan.thinking = thinking;
+	if (request.effort) plan.effort = request.effort;
 	if (options.parentModel) plan.parentModel = options.parentModel;
 	if (options.parentThinking) plan.parentThinking = options.parentThinking;
 	if (options.signal) plan.signal = options.signal;
@@ -115,7 +159,7 @@ export function parentModelOf(value: { provider?: string; id?: string } | undefi
 }
 
 export function asThinkingLevel(value: unknown): ThinkingLevel | undefined {
-	return value === "off" || value === "minimal" || value === "low" || value === "medium" || value === "high" || value === "xhigh"
+	return value === "off" || value === "minimal" || value === "low" || value === "medium" || value === "high" || value === "xhigh" || value === "max"
 		? value
 		: undefined;
 }

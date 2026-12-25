@@ -1,4 +1,6 @@
-export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+
+export type EffortLevel = "fast" | "standard" | "deep" | "expert";
 
 export interface AgentProfile {
 	name: string;
@@ -20,6 +22,7 @@ export interface SubagentRequest {
 	cwd?: string;
 	model?: string;
 	thinking?: ThinkingLevel;
+	effort?: EffortLevel;
 	label?: string;
 	timeoutMs?: number;
 	/** Inline agent profile supplied by the parent instead of a registry lookup. */
@@ -40,6 +43,7 @@ export interface LaunchPlan {
 	excludeTools?: string[];
 	model?: string;
 	thinking?: ThinkingLevel;
+	effort?: EffortLevel;
 	inheritProjectContext: boolean;
 	parentModel?: ParentModel;
 	parentThinking?: ThinkingLevel;
@@ -96,6 +100,9 @@ export interface RunProgress {
 	index: number;
 	agent: string;
 	label?: string;
+	effort?: EffortLevel;
+	model?: string;
+	thinking?: ThinkingLevel;
 	status: "queued" | "running" | "completed" | "failed";
 	currentTool?: string;
 	output?: string;
@@ -119,6 +126,9 @@ export interface ChildRunResult {
 	turns: number;
 	toolCalls: number;
 	durationMs: number;
+	effort?: EffortLevel;
+	model?: string;
+	thinking?: ThinkingLevel;
 	errorKind?: RunErrorKind;
 	outputTruncated?: boolean;
 	aborted?: boolean;
@@ -149,6 +159,9 @@ export interface RunStatus {
 	task: string;
 	startedAt: number;
 	status: "queued" | "running" | "completed" | "failed";
+	effort?: EffortLevel;
+	model?: string;
+	thinking?: ThinkingLevel;
 	currentTool?: string;
 	output?: string;
 	error?: string;
