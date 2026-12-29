@@ -1,6 +1,6 @@
 {
   "name": "subagent-engine",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Minimal Pi extension for launching child Pi subagent sessions",
   "type": "module",
@@ -9,10 +9,15 @@
   },
   "files": [
     "index.ts",
-    "src/**/*.ts"
+    "src/**/*.ts",
+    "assets/*.png",
+    "PHILOSOPHY.md",
+    "DEVELOPMENT.md",
+    "CHANGELOG.md"
   ],
   "scripts": {
-    "test": "node --experimental-strip-types --test test/*.test.ts",
+    "test": "node --experimental-strip-types --import ./test/peers.mjs --test test/*.test.ts",
+    "test:pi": "node test/pi-smoke.mjs",
     "bench": "node --experimental-strip-types bench/engine-bench.ts"
   },
   "pi": {
@@ -22,12 +27,16 @@
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-ai": "*",
+    "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
   "peerDependenciesMeta": {
     "@earendil-works/pi-coding-agent": {
       "optional": true
     },
+    "@earendil-works/pi-ai": { "optional": true },
+    "@earendil-works/pi-tui": { "optional": true },
     "typebox": {
       "optional": true
     }

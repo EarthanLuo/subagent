@@ -1,16 +1,47 @@
-import { modelAllowed } from "./plan.ts";
+import { asThinkingLevel } from "./plan.ts";
 import type { ThinkingLevel } from "./types.ts";
 
 /** Minimal structural model shape from the child Pi ModelRuntime; never exposed raw. */
 export interface AvailableModelLike {
 	provider: string;
 	id: string;
+	api?: string;
+	type?: string;
 	contextWindow?: number;
 	cost?: { input?: number; output?: number } | null;
 }
 
 export interface ModelRuntimeLike {
 	getAvailable(provider?: string, options?: { signal?: AbortSignal }): Promise<readonly AvailableModelLike[]>;
+	getModels?(): readonly AvailableModelLike[];
+	getModel?(provider: string, id: string): AvailableModelLike | undefined;
+	dispose?(): Promise<void> | void;
+}
+
+export function modelRefOf(model: AvailableModelLike): string {
+	return `${model.provider}/${model.id}`;
+}
+
+export function isAllowedModel(model: AvailableModelLike, allowed?: readonly string[]): boolean {
+	return !allowed?.length || allowed.some((entry) => entry.endsWith("/*")
+		? entry === `${model.provider}/*`
+		: entry === modelRefOf(model));
+}
+
+/** Pi virtual selections can route requests (including retries) to another provider. */
+export function isDirectChatModel(model: AvailableModelLike): boolean {
+	return model.api !== "pi-virtual" && (model.type === undefined || model.type === "chat");
+}
+
+/** Diagnostics authored at the model boundary, safe to relay without the SDK exception. */
+export class ModelDiscoveryError extends Error {}
+
+export async function readAvailableModels(runtime: ModelRuntimeLike, provider?: string, signal?: AbortSignal): Promise<readonly AvailableModelLike[]> {
+	const ensureActive = () => { if (signal?.aborted) throw new ModelDiscoveryError("Child model discovery was aborted."); };
+	ensureActive();
+	const available = await runtime.getAvailable(provider, signal ? { signal } : undefined);
+	ensureActive();
+	return available.filter(isDirectChatModel);
 }
 
 export type SupportedThinkingLevels = (model: AvailableModelLike) => readonly string[];
@@ -60,20 +91,19 @@ export async function listAvailableModels(
 	if (!Number.isInteger(offset) || offset < 0) throw new Error("subagent_models: offset must be a non-negative integer.");
 	let available: readonly AvailableModelLike[];
 	try {
-		available = await runtime.getAvailable(provider, options.signal ? { signal: options.signal } : undefined);
-	} catch (error) {
-		if (options.signal?.aborted) throw options.signal.reason instanceof Error ? options.signal.reason : new Error("subagent_models: aborted.");
-		void error;
+		available = await readAvailableModels(runtime, provider, options.signal);
+	} catch {
+		if (options.signal?.aborted) throw new Error("subagent_models: aborted.");
 		throw new Error("subagent_models: failed to inspect available child models; check Pi provider authentication and retry. Credential details are not included.");
 	}
 	const entries: AvailableModelEntry[] = [];
 	for (const model of available) {
 		if (provider !== undefined && model.provider !== provider) continue;
-		const ref = `${model.provider}/${model.id}`;
-		if (options.allowedModels?.length && !modelAllowed(ref, options.allowedModels)) continue;
+		if (!isAllowedModel(model, options.allowedModels)) continue;
+		const ref = modelRefOf(model);
 		let levels: string[];
 		try {
-			levels = [...supportedThinkingLevels(model)];
+			levels = supportedThinkingLevels(model).filter((level) => asThinkingLevel(level) !== undefined);
 		} catch {
 			throw new Error(`subagent_models: failed to read supported thinking levels for '${ref}'.`);
 		}
@@ -117,32 +147,31 @@ export async function resolveExactEffortModel(
 	signal?: AbortSignal,
 ): Promise<{ model: AvailableModelLike; thinkingLevel: ThinkingLevel }> {
 	if (!modelRef || !thinking) {
-		throw new Error("subagent: effort requires an explicit exact provider/id model and thinking level. Call subagent_models to list available candidates.");
+		throw new ModelDiscoveryError("subagent: effort requires an explicit exact provider/id model and thinking level. Call subagent_models to list available candidates.");
 	}
 	let available: readonly AvailableModelLike[];
 	try {
-		available = await runtime.getAvailable(undefined, signal ? { signal } : undefined);
-	} catch (error) {
-		if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("subagent: launch aborted.");
-		void error;
-		throw new Error("subagent: failed to verify available effort models in the child runtime; check Pi provider authentication and retry. Credential details are not included; call subagent_models after fixing authentication.");
+		available = await readAvailableModels(runtime, undefined, signal);
+	} catch {
+		if (signal?.aborted) throw new ModelDiscoveryError("subagent: launch aborted.");
+		throw new ModelDiscoveryError("subagent: failed to verify available effort models in the child runtime; check Pi provider authentication and retry. Credential details are not included; call subagent_models after fixing authentication.");
 	}
-	const matches = available.filter((model) => `${model.provider}/${model.id}` === modelRef);
+	const matches = available.filter((model) => modelRefOf(model) === modelRef);
 	if (matches.length === 0) {
-		throw new Error(`subagent: effort model '${modelRef}' is not currently available with configured credentials. Call subagent_models for an exact available provider/id; no fuzzy match or fallback is used.`);
+		throw new ModelDiscoveryError(`subagent: effort model '${modelRef}' is not currently available with configured credentials. Call subagent_models for an exact available provider/id; no fuzzy match or fallback is used.`);
 	}
 	if (matches.length > 1) {
-		throw new Error(`subagent: effort model '${modelRef}' is ambiguous in the child runtime. Call subagent_models for an exact provider/id.`);
+		throw new ModelDiscoveryError(`subagent: effort model '${modelRef}' is ambiguous in the child runtime. Call subagent_models for an exact provider/id.`);
 	}
 	const model = matches[0]!;
 	let levels: string[];
 	try {
-		levels = [...supportedThinkingLevels(model)];
+		levels = supportedThinkingLevels(model).filter((level) => asThinkingLevel(level) !== undefined);
 	} catch {
-		throw new Error(`subagent: failed to read supported thinking levels for '${modelRef}'. Call subagent_models and retry.`);
+		throw new ModelDiscoveryError(`subagent: failed to read supported thinking levels for '${modelRef}'. Call subagent_models and retry.`);
 	}
 	if (!levels.includes(thinking)) {
-		throw new Error(`subagent: thinking '${thinking}' is not supported by '${modelRef}' (supported: ${levels.join(", ") || "none"}). No silent clamp or fallback is applied; call subagent_models.`);
+		throw new ModelDiscoveryError(`subagent: thinking '${thinking}' is not supported by '${modelRef}' (supported: ${levels.join(", ") || "none"}). No silent clamp or fallback is applied; call subagent_models.`);
 	}
 	return { model, thinkingLevel: thinking };
 }

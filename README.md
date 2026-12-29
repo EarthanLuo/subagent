@@ -1,179 +1,97 @@
-# subagent-engine
+# subagent
 
-Minimal rebuild of the `pi-subagents` runtime core. It keeps one capability: launching child Pi subagent sessions and returning their results.
+**Give Pi several independent tasks, watch them run, and redirect or stop one without interrupting the others.**
 
-See [PHILOSOPHY.md](PHILOSOPHY.md) for the design principles behind the core.
+Suppose you want a second look at a scheduler. One reviewer can check queue fairness while two others look at timeouts and model selection. Pi chooses how to split the work. Each child gets a fresh session, and the widget below the editor shows which reviews are still in progress.
 
-## Architecture
+![Pi's subagent widget shows Queue fairness running while Model policy and Timeout handling have finished.](assets/widget.png)
 
-```text
-subagent tool  +  subagent_models  +  wait / status / steer / stop tools
-   └─ requestsFrom(params)
-        └─ SubagentEngine (in-memory RunRegistry)
-             ├─ start() / startMany()      return run handles immediately
-             ├─ wait() / status() / steer() / stop()
-             ├─ AgentRegistry.resolve()    runtime + project/user markdown agents
-             ├─ planRun()                  pure request → LaunchPlan
-             ├─ SessionHost.open()         Pi AgentSession boundary
-             │    └─ PiSessionHost         lazy SDK, shared ModelRuntime, in-memory session
-             └─ ChildRunResult             output + usage + error + duration
+*Both screenshots are cropped from the actual Pi 1.12.0 terminal UI, built-in dark theme. The local test provider simulated the reviews, timings reflect local execution, and token and cost data are synthetic.*
+
+**Before you delegate:** Each child can make billable model requests and use local tools. The child provider receives its role, task, steering messages, selected context and subsequent tool results. The parent receives the returned text. Don't put secrets in prompts or assume that `readOnly` protects sensitive files. Children use the same OS account as Pi; this is **not a sandbox**. Installing the extension or browsing runs starts no children. To prevent delegation, disable the extension or remove its package.
+
+## Try it in Pi
+
+Tested on Windows with Pi **1.12.0** and Node.js **22.24.0**. Pi supplies the runtime dependencies. Use a chat model with credentials available to Pi's child runtime, not just a temporary provider in the parent session. No other extension, role file or configuration is required.
+
+From this checkout of **0.2.0**, try one session or install the local package for future sessions:
+
+```sh
+pi -e .
+# Or, to keep using this checkout:
+pi install .
 ```
 
-- One request = one child `AgentSession`; the parent composes orchestration by choosing start/wait/status/steer/stop calls.
-- No fixed chain or workflow DSL. Runs can be started detached and composed adaptively from their results.
-- Foreground only. Results return through the tool call; no daemon, file watcher, polling loop, result files, or status scanner.
-- Session storage is in-memory, so there is no per-run disk I/O.
-- The Pi SDK is loaded lazily on the first launch and one `ModelRuntime` is shared by all children; `subagent_models` reads candidates from that same child runtime.
-- No bundled agents. The parent defines agents at runtime or reuses project/user markdown files.
-- Agent discovery is synchronous and cached; no watchers.
-- Every run has a wall-clock timeout (30 minutes by default, `timeoutMs` per call or task), plus launch and stall timeouts.
-- Abort and timeout abort and dispose the child session even if the child does not cooperate.
-- Truncated, errored, aborted and empty terminal responses fail closed; transient intermediate errors do not poison a later success.
+To use the version on GitHub instead (which may differ from this checkout):
 
-## Stability and security policy
-
-Configure the engine, not the tool call, so the model cannot relax it:
-
-```ts
-new SubagentEngine({
-  allowedRoots: ["/path/to/project"], // cwd must resolve inside these roots
-  allowedModels: ["anthropic/*"],     // exact model or provider/*
-  readOnly: true,                     // strips bash/write/edit/apply_patch
-  maxConcurrentRuns: 8,               // excess runs queue
-  maxTaskChars: 100_000,
-  maxOutputChars: 50_000,
-  maxTurns: 200,
-  maxToolCalls: 1000,
-  maxCost: 5,
-  launchTimeoutMs: 60_000,
-  stallTimeoutMs: 300_000,
-});
+```sh
+pi -e git:github.com/EarthanLuo/subagent
+# Or install it:
+pi install git:github.com/EarthanLuo/subagent
 ```
 
-- `allowedRoots` defaults to the call cwd and uses real paths, so `..` and symlinks cannot escape.
-- Agents can declare `readOnly: true` (or `acceptanceRole: read-only`) to strip mutating tools themselves.
-- Failures carry `errorKind`: `validation`, `policy`, `budget`, `timeout`, `aborted`, `child`, `unknown`.
-- `allowedRoots` and `readOnly` are policy constraints, not an OS sandbox: tools still run with the user's local permissions.
-- `allowedModels` also filters `subagent_models` output and is enforced by `planRun` for effort requests; PiSessionHost additionally re-checks the exact model and thinking level against the child runtime's credential-ready candidates.
+Choose one source. If Pi is already open, finish any live children before `/reload`. Open `/subagent-status`: a fresh session should show **No subagent runs retained**. Press **Esc** to close it.
 
-## Tool surface
+In a checkout with `src/engine.ts`, `src/runs.ts` and `src/models.ts`, paste this into Pi:
 
-| Tool | Purpose |
-|---|---|
-| `subagent` | Start one child or parallel `tasks`; `agent` is a registered name or an inline definition; blocks by default, `detached: true` returns run ids |
-| `subagent_models` | Read-only list of credential-ready child chat models with `provider/id`, supported thinking levels, context and input/output reference prices per million; optional exact `provider` filter and `offset` paging (max 50 per page) |
-| `subagent_agents` | List agents, define a named runtime agent, or remove one |
-| `subagent_wait` | Wait for ids (or active runs), `mode: "all"` or `"any"`, optional `timeoutMs` |
-| `subagent_status` | Read in-memory state, current tool and partial output |
-| `subagent_steer` | Send a steering message to a running child |
-| `subagent_stop` | Stop selected runs or all active runs |
-| `/subagent-status` | Show detailed retained runs in the TUI |
+> Use `subagent` with three detached tasks. Define each reviewer inline with `readOnly: true` and `tools: ["read"]`. Label them Queue fairness, Timeout handling and Model policy. Have them review src/runs.ts, src/engine.ts plus src/execution.ts, and src/models.ts respectively. Ask each for one concrete risk or “no issues found”. Wait for their IDs and summarize the results. Do not modify files.
 
-## Model selection and effort
+Pi returns run IDs first. **Accepted doesn't mean completed.** Open `/subagent-status` while the reviewers work. A fast review may already be in the finished section. The widget shows up to eight active and three recent runs, counts hidden rows separately and drops each finished row after eight seconds. The menu keeps up to 200 runs, evicting finished runs first.
 
-The parent agent owns model and effort decisions. Nothing in this extension hard-codes model rankings, auto-routes models, or uses a static provider/model table. Call the read-only `subagent_models` tool on demand for real candidates, pick the model and thinking level yourself, and do not treat `max` support as a measure of model strength:
+## Read a review or change its direction
 
-- It calls the same child `ModelRuntime.getAvailable()` source used by `PiSessionHost`, not the main session's model registry, and applies the engine's `allowedModels` policy.
-- Each row shows `provider/id`, the model's actual supported thinking levels from Pi, context window, and input/output reference price per million. `provider` is an exact filter.
-- Output is paginated (at most 50 models per page); pass `offset` for the next page.
-- It makes no chat request, keeps no model-list cache, and never exposes API keys, headers or base URLs. It only reports models with configured credentials; that is not proof of permission or quota. Real access and quota are checked on the first model request, so do not repeatedly probe.
+Use **↑ / ↓** to choose a run and **Enter** to open it. **Page Up / Page Down** and **Home / End** work in the list and in long details. A selection follows the same run as other reviews finish. **Esc** goes back one level or closes the list.
 
-Four effort levels name the parent's selected task tier; they do not map to models or thinking levels automatically:
+![The Model policy review shows the selected model, thinking level, elapsed and queue time, token counts, estimated cost, task and final answer.](assets/detail.png)
 
-| Effort | Meaning for the parent's decision |
-|---|---|
-| `fast` | Quick lookup |
-| `standard` | Regular development |
-| `deep` | Complex debugging |
-| `expert` | High-risk design |
+- **Steer:** In a running review press **s**, type `Check whether the oldest queued job can starve.`, then press **Enter**. Pi queues the instruction for the child; it may finish before acting on it. **Esc** discards the draft.
+- **Stop:** Press **x** on an active run. Check the ID, choose **Stop this run** and confirm. **Cancel** is selected by default. A queued child never starts; an active child is asked to abort. This does not undo a tool action or charge already incurred.
+- **Wait:** Ask Pi to wait for the specific IDs. A wait timeout leaves the children running. If one review fails, check its failure category and retry only the work you actually need. A mixed batch can include successful results.
 
-Single requests and each `tasks[]` item can pass `effort`, but an effort task must also explicitly pass an exact full `model` (`provider/id`) and a `thinking` level the model actually supports. Explicit call fields override role defaults. Missing fields fail with an error pointing to `subagent_models`. The examples below use valid candidates in this workspace (`deepseek/deepseek-flash` with `low`; `deepseek/deepseek-v4-pro` with `high` or `max`); discover current candidates first with `subagent_models` rather than treating these as a default mapping:
+**Runs and runtime roles are temporary.** Tree navigation, switching sessions, reloading or quitting stops outstanding work and clears these handles. Opening old history does not restart anything. Pi may still store tool arguments (including role prompts and instructions) and returned text in the parent conversation. The extension writes no separate child transcript or run log.
 
-```ts
-subagent({
-  agent: "reviewer",
-  task: "Audit the concurrency change for races.",
-  effort: "deep",
-  model: "deepseek/deepseek-v4-pro",
-  thinking: "high",
-});
+## Which model runs a review?
 
-subagent({
-  tasks: [
-    { agent: "scout", task: "Map the auth entry points.", effort: "fast", model: "deepseek/deepseek-flash", thinking: "low" },
-    { agent: "worker", task: "Implement the fix.", effort: "expert", model: "deepseek/deepseek-v4-pro", thinking: "max" },
-  ],
-});
+By default, the child uses the parent's model, unless a role or task specifies one. Ask Pi to call `subagent_models` to see child candidates and supported thinking levels. It checks configured credentials, **not** permission or quota, and does not make a chat request. If the model is missing, check Pi's provider configuration rather than repeating launches.
+
+`effort` describes the parent's task assessment (`fast`, `standard`, `deep`, `expert`). It never picks a model. With effort, specify an exact available `provider/id` **and** a supported `thinking` level on that task. There is no automatic substitution or thinking downgrade. Support for `max` does not rank model quality.
+
+<details>
+<summary>Tools, roles and limits</summary>
+
+| Tool | What it does |
+| --- | --- |
+| `subagent` | Launch one `agent` + `task`, or parallel `tasks`. Wait by default; `detached: true` returns handles. |
+| `subagent_models` | List up to 50 candidates with context and reference prices per million tokens. Filter by exact `provider`, page with `offset`. |
+| `subagent_agents` | List roles, `define` a named role for this scope or `remove` a runtime role. No bundled roles. |
+| `subagent_status` | Query `ids` or all retained runs, including partial output and usage. |
+| `subagent_wait` | Wait for `ids` or the currently active set. `mode: "any"` returns on the first completion; the default is `"all"`. |
+| `subagent_steer` | Send a `message` to a running `id`. |
+| `subagent_stop` | Stop selected `ids`; **omitting IDs targets all active runs**. Model tools do not open confirmation dialogs. |
+
+A single inline review looks like this:
+
+```json
+{
+  "agent": { "name": "review", "systemPrompt": "Report one scheduling risk or say no issues found.", "tools": ["read"], "readOnly": true },
+  "task": "Review src/runs.ts for starvation.",
+  "label": "Queue fairness",
+  "detached": true
+}
 ```
 
-- Top-level `effort` is rejected when `tasks[]` is used; pass it on each task item instead.
-- `planRun` validates required effort fields and existing policies (including `allowedModels`).
-- Before actually creating a session, `PiSessionHost` verifies the exact `provider/id` and thinking level against the same child runtime `getAvailable()` candidates and Pi's `getSupportedThinkingLevels(matchedModel)`. It uses the matched model object, with no fuzzy match, silent clamp or fallback. If the model or level is unavailable, the error returns to the parent; the engine never switches models or replays automatically.
-- For effort tasks, `effort`, `model` and `thinking` stay traceable in result details and run status, including detached runs (also shown by `subagent_status`/`/subagent-status`).
-- Requests without `effort` keep the previous model inheritance, role-default and resolution behavior unchanged.
+Use the returned IDs as opaque strings. With `tasks`, set model, thinking, effort, label and timeout on each item. `cwd` is relative to the session directory, or to the batch directory for an item. It must resolve inside an allowed root. Explicit `tools: []` disables all child tools. Project context files require both a trusted project and `inheritProjectContext: true`.
 
-## TUI
+Optional roles live in the Pi agent directory under `agents/*.md`, or in a trusted project's `.pi/agents/*.md` and `.agents/*.md`. Runtime definitions take precedence over project and user files. See [development notes](DEVELOPMENT.md) for the format and host policy.
 
-In interactive Pi sessions a live widget appears below the editor while runs are active or queued, and stays for 8 seconds after the last run settles. It shows:
+Defaults: eight simultaneous children, 200 outstanding runs through the tools, 30 minutes per execution (including startup), one minute to launch, five minutes without activity, 200 turns, 1,000 tool starts, 100,000 task characters and 50,000 retained output characters per child. There is **no default dollar cap**. Costs are estimates from reported usage, not invoices. Model-facing tool text is limited to 50 KB or 2,000 lines. If clipped, query individual IDs or open the details. Provider truncation is a failure, not a successful preview.
 
-- run id, label/agent, queued/running/completed/failed state
-- current tool and elapsed time
-- task preview, partial output and classified errors
-- active run count in the footer status bar
+</details>
 
-The `/subagent-status [runId]` command prints the detailed view including usage and error details.
+## Good to know
 
-Detached runs live in the parent process memory: they survive the tool call returning, but not the extension/session shutting down.
+- Only the main interactive TUI has the widget and menu. The tools also work in headless Pi. A detached child cannot outlive the hosting session.
+- Upgrading from 0.1.0? `/subagent-status <id>` now preselects a row rather than bypassing the menu. Tool `details` are metadata, not a second copy of the answer. See [compatibility notes](CHANGELOG.md).
+- Check your source with `pi list`. For a Git install, use `pi update git:github.com/EarthanLuo/subagent` or `pi remove git:github.com/EarthanLuo/subagent`. For a local install use `pi remove .` from the checkout.
 
-## Files
-
-| File | Responsibility |
-|---|---|
-| `index.ts` | Pi extension entry and child-recursion guard |
-| `src/tool.ts` | tool schemas, result rendering and tool registration |
-| `src/requests.ts` | tool params → requests and detached run summaries |
-| `src/models.ts` | child model listing/paging, exact effort verification and formatting |
-| `src/engine.ts` | single/parallel run lifecycle, progress, abort, usage |
-| `src/plan.ts` | pure `AgentProfile + request → LaunchPlan`, effort validation and model policy |
-| `src/tui.ts` | live status widget, footer status and `/subagent-status` |
-| `src/agents.ts` | runtime definitions and optional user/project markdown discovery |
-| `src/pi-host.ts` | Pi SDK adapter (`createAgentSession`) |
-| `src/types.ts` | shared engine types |
-
-## Agent definitions
-
-The extension ships no default agents. The parent can define them at runtime:
-
-```ts
-subagent_agents({
-  define: {
-    name: "reviewer",
-    description: "Read-only review",
-    systemPrompt: "Review the diff for defects.",
-    tools: ["read", "grep", "find", "ls"],
-    readOnly: true,
-  },
-});
-
-subagent({ agent: "reviewer", task: "Review this change." });
-```
-
-Or pass an inline definition directly:
-
-```ts
-subagent({
-  agent: { name: "scout", systemPrompt: "Map the auth flow.", tools: ["read", "grep", "find", "ls"] },
-  task: "Find the auth entry points.",
-});
-```
-
-Named definitions live in session memory and are highest priority. Optional markdown files are also discovered from `<cwd>/.pi/agents/*.md` / `<cwd>/.agents/*.md` (project) and `~/.pi/agent/agents/*.md` (user). Frontmatter keys: `name`, `description`, `model`, `thinking`, `tools`, `excludeTools`, `readOnly`, `inheritProjectContext`; the body is the system prompt.
-
-## Test and benchmark
-
-```bash
-node --experimental-strip-types --test test/*.test.ts
-node --experimental-strip-types bench/engine-bench.ts
-```
-
-The benchmark measures orchestration overhead with a no-op host only; real run time is dominated by model and tool latency.
+[Design principles](PHILOSOPHY.md) · [Development and verification](DEVELOPMENT.md) · [Changelog](CHANGELOG.md) · [Issues](https://github.com/EarthanLuo/subagent/issues)

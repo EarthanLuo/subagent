@@ -6,7 +6,9 @@ export const EFFORT_LEVELS: readonly EffortLevel[] = ["fast", "standard", "deep"
 export const THINKING_LEVELS: readonly ThinkingLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /** Tools that can mutate the workspace or run arbitrary commands. */
-export const MUTATING_TOOLS = ["bash", "write", "edit", "apply_patch", "multi_edit"] as const;
+export const MUTATING_TOOLS = ["bash", "powershell", "write", "edit", "apply_patch", "multi_edit"] as const;
+const READ_TOOLS = new Set(["read", "grep", "find", "ls"]);
+export const MAX_TIMER_MS = 2_147_483_647;
 
 export class PolicyError extends Error {
 	constructor(message: string) {
@@ -24,6 +26,7 @@ export interface PlanOptions {
 	allowedModels?: string[];
 	maxTaskChars?: number;
 	readOnly?: boolean;
+	projectTrusted?: boolean;
 }
 
 function realDirectory(input: string): string {
@@ -48,12 +51,14 @@ function realRoot(input: string): string {
 
 function isInside(root: string, candidate: string): boolean {
 	const relative = path.relative(root, candidate);
-	return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+	return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
 }
 
 function resolveCwd(inputCwd: string | undefined, parentCwd: string, allowedRoots: string[]): string {
-	const candidate = realDirectory(path.resolve(parentCwd, inputCwd ?? "."));
-	const roots = allowedRoots.map(realRoot);
+	const absolute = path.resolve(parentCwd, inputCwd ?? ".");
+	const candidate = realDirectory(absolute);
+	// Reuse the same realpath observation for an identical root, never across launches.
+	const roots = allowedRoots.map((root) => path.resolve(root) === absolute ? candidate : realRoot(root));
 	if (!roots.some((root) => isInside(root, candidate))) {
 		throw new PolicyError(`subagent: cwd '${candidate}' is outside allowed roots: ${roots.join(", ")}.`);
 	}
@@ -81,9 +86,8 @@ export function isExactModelRef(value: string): boolean {
 }
 
 export function effortTrace(request: { effort?: EffortLevel; model?: string; thinking?: ThinkingLevel }): { effort?: EffortLevel; model?: string; thinking?: ThinkingLevel } {
-	if (!request.effort) return {};
 	return {
-		effort: request.effort,
+		...(request.effort ? { effort: request.effort } : {}),
 		...(request.model ? { model: request.model } : {}),
 		...(request.thinking ? { thinking: request.thinking } : {}),
 	};
@@ -108,19 +112,26 @@ function validateEffortRequest(request: SubagentRequest): void {
 	}
 }
 
-/** Pure request planning: no process state, no SDK calls. */
-export function planRun(profile: AgentProfile, request: SubagentRequest, options: PlanOptions): LaunchPlan {
+export function allowsTool(policy: Pick<LaunchPlan, "tools" | "excludeTools" | "readOnly">, name: string): boolean {
+	return (!policy.readOnly || READ_TOOLS.has(name))
+		&& (!policy.tools || policy.tools.includes(name))
+		&& !policy.excludeTools?.includes(name.toLowerCase());
+}
+
+/** Reproducible policy decision. No filesystem, credentials, model lookup or session. */
+export function decideLaunch(profile: AgentProfile, request: SubagentRequest, options: PlanOptions) {
 	if (!request.task.trim()) throw new Error("subagent: task must not be empty.");
 	if (options.maxTaskChars !== undefined && request.task.length > options.maxTaskChars) {
 		throw new Error(`subagent: task is ${request.task.length} characters, over the limit of ${options.maxTaskChars}.`);
 	}
-	if (request.timeoutMs !== undefined && (!Number.isInteger(request.timeoutMs) || request.timeoutMs < 1)) {
-		throw new Error("subagent: timeoutMs must be a positive integer.");
+	if (request.timeoutMs !== undefined && (!Number.isInteger(request.timeoutMs) || request.timeoutMs < 1 || request.timeoutMs > MAX_TIMER_MS)) {
+		throw new Error(`subagent: timeoutMs must be a positive integer up to ${MAX_TIMER_MS}.`);
 	}
 	validateEffortRequest(request);
-	const cwd = resolveCwd(request.cwd, options.cwd, options.allowedRoots ?? [options.cwd]);
 	const model = request.model ?? profile.model;
 	const thinking = request.thinking ?? profile.thinking;
+	if (thinking !== undefined && !asThinkingLevel(thinking)) throw new Error("subagent: invalid thinking level.");
+	if (model !== undefined && !model.trim()) throw new Error("subagent: model must not be empty.");
 	const readOnly = Boolean(profile.readOnly || options.readOnly);
 	const modelRef = effectiveModel(profile, request, options.parentModel);
 	if (options.allowedModels?.length) {
@@ -130,23 +141,35 @@ export function planRun(profile: AgentProfile, request: SubagentRequest, options
 		}
 	}
 	const excluded = new Set((profile.excludeTools ?? []).map((tool) => tool.toLowerCase()));
-	let tools = profile.tools ? [...profile.tools] : undefined;
-	if (readOnly) {
-		for (const tool of MUTATING_TOOLS) excluded.add(tool);
-		if (tools) tools = tools.filter((tool) => !excluded.has(tool.toLowerCase()));
+	if (profile.tools?.some((name) => /^[+-]/.test(name.trim()))) {
+		throw new PolicyError("subagent: tools is an allowlist; SDK default-tool modifiers are not permitted.");
 	}
+	if (readOnly) for (const tool of MUTATING_TOOLS) excluded.add(tool);
+	const toolPolicy = { readOnly, ...(excluded.size ? { excludeTools: [...excluded] } : {}) };
+	const tools = profile.tools?.filter((name) => allowsTool(toolPolicy, name));
+	return {
+		...(model ? { model } : {}),
+		...(thinking ? { thinking } : {}),
+		...(request.effort ? { effort: request.effort } : {}),
+		...toolPolicy,
+		...(tools ? { tools } : {}),
+		inheritProjectContext: profile.inheritProjectContext && options.projectTrusted !== false,
+	};
+}
+
+/** Resolve paths at launch, independently of the pure policy decision. */
+export function planRun(profile: AgentProfile, request: SubagentRequest, options: PlanOptions): LaunchPlan {
+	const cwd = resolveCwd(request.cwd, options.cwd, options.allowedRoots ?? [options.cwd]);
+	const decision = decideLaunch(profile, request, options);
 	const plan: LaunchPlan = {
+		...decision,
 		agent: profile,
 		request: { ...request, agent: profile.name, cwd },
 		cwd,
 		systemPrompt: profile.systemPrompt,
-		inheritProjectContext: profile.inheritProjectContext,
+		projectTrusted: options.projectTrusted,
+		allowedModels: options.allowedModels,
 	};
-	if (tools?.length) plan.tools = tools;
-	if (excluded.size > 0) plan.excludeTools = [...excluded];
-	if (model) plan.model = model;
-	if (thinking) plan.thinking = thinking;
-	if (request.effort) plan.effort = request.effort;
 	if (options.parentModel) plan.parentModel = options.parentModel;
 	if (options.parentThinking) plan.parentThinking = options.parentThinking;
 	if (options.signal) plan.signal = options.signal;
@@ -159,7 +182,5 @@ export function parentModelOf(value: { provider?: string; id?: string } | undefi
 }
 
 export function asThinkingLevel(value: unknown): ThinkingLevel | undefined {
-	return value === "off" || value === "minimal" || value === "low" || value === "medium" || value === "high" || value === "xhigh" || value === "max"
-		? value
-		: undefined;
+	return THINKING_LEVELS.includes(value as ThinkingLevel) ? value as ThinkingLevel : undefined;
 }

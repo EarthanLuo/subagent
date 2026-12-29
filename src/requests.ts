@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { profileFromDefinition, type AgentDefinitionInput } from "./agents.ts";
 import { effortTrace } from "./plan.ts";
 import type { EffortLevel, RunHandle, SubagentRequest, ThinkingLevel } from "./types.ts";
@@ -34,7 +35,7 @@ function requestFrom(agent: AgentRef, task: string, extras: Partial<SubagentRequ
 	return { ...extras, agent: definition.name, task, definition };
 }
 
-export function requestsFrom(params: SubagentParams): SubagentRequest[] {
+export function requestsFrom(params: SubagentParams, sessionCwd = process.cwd()): SubagentRequest[] {
 	if (params.tasks !== undefined) {
 		if (params.agent !== undefined || params.task !== undefined) {
 			throw new Error("subagent: omit top-level agent and task when passing tasks.");
@@ -42,9 +43,10 @@ export function requestsFrom(params: SubagentParams): SubagentRequest[] {
 		if (params.effort !== undefined) {
 			throw new Error("subagent: pass effort on each tasks[] item; top-level effort is not allowed with tasks.");
 		}
+		if (!params.tasks.length) throw new Error("subagent: tasks must not be empty.");
 		return params.tasks.map((task) => requestFrom(task.agent, task.task, {
-			...(task.cwd ? { cwd: task.cwd } : {}),
-			...(task.model ? { model: task.model } : {}),
+			...(params.cwd || task.cwd ? { cwd: path.resolve(sessionCwd, params.cwd ?? ".", task.cwd ?? ".") } : {}),
+			...(task.model !== undefined ? { model: task.model } : {}),
 			...(task.thinking ? { thinking: task.thinking } : {}),
 			...(task.effort !== undefined ? { effort: task.effort } : {}),
 			...(task.label ? { label: task.label } : {}),
@@ -54,7 +56,7 @@ export function requestsFrom(params: SubagentParams): SubagentRequest[] {
 	if (params.agent === undefined || params.task === undefined) throw new Error("subagent: pass agent and task, or a tasks array.");
 	return [requestFrom(params.agent, params.task, {
 		...(params.cwd ? { cwd: params.cwd } : {}),
-		...(params.model ? { model: params.model } : {}),
+		...(params.model !== undefined ? { model: params.model } : {}),
 		...(params.thinking ? { thinking: params.thinking } : {}),
 		...(params.effort !== undefined ? { effort: params.effort } : {}),
 		...(params.label ? { label: params.label } : {}),
@@ -68,7 +70,7 @@ export function detachedRunSummary(handle: Pick<RunHandle, "id" | "request" | "p
 		index: handle.progress.index,
 		agent: handle.request.agent,
 		...(handle.request.label ? { label: handle.request.label } : {}),
-		...effortTrace(handle.request),
+		...effortTrace(handle.progress),
 		status: handle.progress.status,
 	};
 }

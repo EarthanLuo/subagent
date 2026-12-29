@@ -2,7 +2,7 @@ import { SubagentEngine } from "../src/engine.ts";
 import { AgentRegistry, parseAgentMarkdown } from "../src/agents.ts";
 import type { ChildSession, ChildSessionEvent, LaunchPlan, SessionHost } from "../src/types.ts";
 
-/** In-process no-op host, measuring engine/orchestration overhead only (no LLM or disk). */
+/** No model or child tools. Execution includes real directory and launch-policy checks. */
 class NoopSession implements ChildSession {
 	readonly sessionId = "noop";
 	readonly messages: any[] = [];
@@ -25,7 +25,7 @@ class NoopHost implements SessionHost {
 	}
 }
 
-const agent = parseAgentMarkdown("---\nname: noop\ndescription: noop\n---\n\nnoop", "noop", "builtin");
+const agent = parseAgentMarkdown("---\nname: noop\ndescription: noop\n---\n\nnoop", "noop", "runtime");
 const registry = {
 	resolve: () => agent,
 	list: () => [agent],
@@ -36,7 +36,10 @@ async function measure(label: string, tasks: number, rounds: number): Promise<vo
 	await engine.runMany(Array.from({ length: tasks }, (_, index) => ({ agent: "noop", task: `t${index}` })), { cwd: process.cwd() });
 	const started = performance.now();
 	for (let round = 0; round < rounds; round++) {
-		await engine.runMany(Array.from({ length: tasks }, (_, index) => ({ agent: "noop", task: `t${index}` })), { cwd: process.cwd() });
+		const results = await engine.runMany(Array.from({ length: tasks }, (_, index) => ({ agent: "noop", task: `t${index}` })), { cwd: process.cwd() });
+		if (results.length !== tasks || results.some((r, i) => r.exitCode || r.output !== `done:t${i}` || r.turns !== 1)) {
+			throw new Error(`Invalid benchmark result in ${label}, round ${round}.`);
+		}
 	}
 	const elapsed = performance.now() - started;
 	const total = tasks * rounds;
@@ -46,3 +49,4 @@ async function measure(label: string, tasks: number, rounds: number): Promise<vo
 await measure("single", 1, 1000);
 await measure("parallel x8", 8, 250);
 await measure("parallel x32", 32, 100);
+await engine.dispose();

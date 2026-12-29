@@ -47,6 +47,9 @@ export interface LaunchPlan {
 	inheritProjectContext: boolean;
 	parentModel?: ParentModel;
 	parentThinking?: ThinkingLevel;
+	projectTrusted?: boolean;
+	allowedModels?: readonly string[];
+	readOnly?: boolean;
 	signal?: AbortSignal;
 }
 
@@ -55,7 +58,7 @@ export interface SessionUsage {
 	output?: number;
 	cacheRead?: number;
 	cacheWrite?: number;
-	cost?: number;
+	cost?: number | { total?: number };
 }
 
 export interface ChildMessage {
@@ -63,19 +66,23 @@ export interface ChildMessage {
 	content?: string | Array<{ type?: string; text?: string }>;
 	stopReason?: string;
 	errorMessage?: string;
-	usage?: SessionUsage & { cost?: number | { total?: number } };
+	usage?: SessionUsage;
 }
 
 export interface ChildSessionEvent {
 	type?: string;
 	message?: ChildMessage;
 	toolName?: string;
+	toolCallId?: string;
+	assistantMessageEvent?: { type: string; delta?: string };
 	error?: unknown;
 }
 
 export interface ChildSession {
 	readonly sessionId: string;
 	readonly messages: readonly ChildMessage[];
+	readonly model?: string;
+	readonly thinking?: ThinkingLevel;
 	prompt(text: string): Promise<void>;
 	steer?(text: string): Promise<void>;
 	subscribe(listener: (event: ChildSessionEvent) => void): () => void;
@@ -96,7 +103,14 @@ export interface RunUsage {
 	cost: number;
 }
 
+export type RunPhase = "queued" | "opening" | "prompting" | "stopping" | "settling" | "settled";
+
 export interface RunProgress {
+	runId?: string;
+	phase?: RunPhase;
+	turns?: number;
+	toolCalls?: number;
+	usage?: RunUsage;
 	index: number;
 	agent: string;
 	label?: string;
@@ -140,6 +154,7 @@ export interface RunOptions {
 	signal?: AbortSignal;
 	parentModel?: ParentModel;
 	parentThinking?: ThinkingLevel;
+	projectTrusted?: boolean;
 	onProgress?: (progress: RunProgress) => void;
 	onUpdate?: (results: RunProgress[]) => void;
 }
@@ -158,7 +173,13 @@ export interface RunStatus {
 	label?: string;
 	task: string;
 	startedAt: number;
-	status: "queued" | "running" | "completed" | "failed";
+	queuedAt?: number;
+	endedAt?: number;
+	queueMs?: number;
+	phase?: RunPhase;
+	usage?: RunUsage;
+	outputTruncated?: boolean;
+	status: RunProgress["status"];
 	effort?: EffortLevel;
 	model?: string;
 	thinking?: ThinkingLevel;

@@ -1,109 +1,53 @@
-# Design Philosophy
+# Design philosophy
 
-> **A small, fast, clearly bounded execution substrate that the parent agent can program freely — not an orchestration framework with its own workflows and default roles.**
+**The parent decides what to delegate, to whom, on which model and what to do next. The engine executes one bounded child session per request.** A queue is not a workflow. A run receipt is not permission to run again.
 
-## Core principles
+## 1. Keep orchestration outside the engine
 
-### 1. Primitives over fixed flows
+Start, wait, inspect, steer and stop compose without a scheduler service, routing table, preset role, workflow language or implicit follow-up. Discovery describes available models, not their quality. Runtime definitions are data. A parent can use one inline definition and never manage a role catalog. No companion extension is required.
 
-The engine provides mechanism, not orchestration opinions.
+Code size is a constraint. New code should prevent a demonstrated failure or buy a measurable capability, not create a second execution path. Prefer removing accidental complexity to maintaining parallel implementations.
 
-- Do not add fixed chains, workflow DSLs, schedules, missions, or preset pipelines to the core.
-- Give the parent agent composable primitives: `start`, `wait`, `status`, `steer`, `stop`.
-- Let the parent decide sequence, parallelism, branching, dynamic fanout and loops from actual intermediate results.
+## 2. Give each state a lifetime
 
-The extension says what it can do. The parent agent decides what to do.
+`RunRegistry` owns admission order, in-flight slots, progress, terminal results, observers and retention. `AgentRegistry` owns role discovery and runtime names. A submitted job keeps its selected definition even if the parent redefines the role. The Pi host owns its lazy child model runtime, not the parent account or an injected runtime.
 
-### 2. No implicit default roles
+Runs are live capabilities, not conversation state. Tree navigation drains jobs and forgets runtime roles. Replacement and shutdown also retire the host. A new runtime uses a new run-ID prefix. No branch read, reload or resume rehydrates a session, resurrects a job or replays a tool call.
 
-The extension ships no default agents and makes no assumptions about task division.
+## 3. One execution path and one terminal commit
 
-- Roles are user/parent policy, not framework worldview.
-- The parent can define named agents at runtime or pass an inline definition for one call.
-- Optional user/project markdown files provide persistence, not mandatory defaults.
-- Definitions are data: name, system prompt, tools, model, thinking, read-only policy and context policy.
+Foreground and detached batches enter the same queue. A batch limit narrows eligibility; it does not start an invisible second pool. The registry commits exactly one result per job and frees a slot only after cleanup has been attempted. Invalid IDs reject a control operation before it acts. Parallel launches are independent attempts, not an atomic transaction: report partial outcomes, never restart the batch to reconstruct missing data.
 
-### 3. Code size is a design constraint
+Planning separates the deterministic decision from realpath checks. The SDK verifies the resolved model and actual session selection. An effort tier requires explicit inputs and never infers a model or thinking level from a role or price.
 
-Fewer lines are a feature when the capability stays clear.
+## 4. Enforce boundaries where work happens
 
-- Eliminate duplicate execution paths rather than patching over them.
-- A new capability must earn its place in code, latency, tokens and maintenance.
-- Prefer redesign over preserving accidental complexity or compatibility shims.
-- Keep the core in-memory and dependency-light until a real requirement demands more.
+The session directory, not a model-supplied `cwd`, establishes the default root. Resolve real paths at launch. Honor project trust before loading roles or context. A read-only profile removes command execution including PowerShell. An empty allowlist stays empty. The host supplies an isolated resource loader, not another copy of the parent extension stack. SDK preflight checks guard against work after cancellation.
 
-Complexity must buy a concrete capability; otherwise it is debt.
+These are restrictions on which session and tools Pi can invoke. They do not isolate the filesystem, network or OS account. Time and cost limits cannot revoke a request already delivered, a process already started or unreported charges.
 
-### 4. Stability and security are hard boundaries
+## 5. Keep human controls local
 
-Reliability comes from enforced bounds, not from asking the model to behave.
+`/subagent-status` opens the run list, even with arguments or no jobs. A run ID can focus a row but cannot trigger an action. Esc exits one level. A stop confirmation names one ID and defaults to cancellation. The model uses the same operations directly, without requiring a terminal. Child processes marked by `PI_SUBAGENT_CHILD=1` cannot register or use these tools.
 
-- Timeouts: overall run, launch and stall timeout.
-- Cancellation: abort must stop and dispose the child, even if it does not cooperate.
-- Resource limits: concurrency queue, task/output size, turns, tool calls and cost.
-- Policy: allowed roots, allowed models, read-only/mutating tool exclusion.
-- Fail closed: truncated, errored, aborted or empty terminal results are failures.
-- Error classification: `validation`, `policy`, `budget`, `timeout`, `aborted`, `child`, `unknown`.
-- Policy is configured by the host/engine, never relaxed by model input.
+## 6. Inspect evidence, not live handlers
 
-Host policy constraints are explicit and verifiable. They are not advertised as an OS sandbox when the child still runs with the user's local permissions.
+Pi owns the history. Only matched call IDs from the supplied active branch support historical claims. Unmatched evidence stays unknown. `details` contain bounded projections; do not copy prompts, free-form results, session IDs or raw failures there. Native Pi arguments and result text are still sensitive.
 
-### 5. Conservative defaults, explicit growth
+Only pure decisions can be simulated: for example, which selected runs were eligible for a stop given their recorded states. That decision says nothing about remote cancellation. Never fetch current credentials, open a session or ask a model to fill a historical gap. Do not add a generic inspector or second log here.
 
-Start with the smallest closed loop and let capabilities grow only from demonstrated need.
+## 7. Make failure and pending work visible
 
-- In-memory run state is enough until background persistence is required.
-- No daemon, watcher, polling loop, result files or UI surface in the core.
-- Add worktree isolation, process sandboxing, durable resume, audit logs or RPC only when a concrete use case justifies the cost.
-- Do not pre-build a framework for hypothetical future needs.
+`queued`, `running`, `completed` and `failed` retain their original meanings. A phase qualifies live work; a failure kind explains a terminal result. Accepted is not completed, a wait timeout is not a run timeout, and steering accepted is not proof that the model acted. Empty, errored, aborted, unfinished and provider-truncated responses fail closed. A local display limit never changes a valid result into a provider failure.
 
-### 6. Parent orchestrates, engine executes
+All views derive from the registry. Active and recent omissions are counted independently. The detailed list has no last-N cutoff beyond actual retention. Selection follows IDs, not row numbers. Handle narrow screens, control sequences and long text without discarding the stored result.
 
-The responsibility split is deliberate:
+## 8. Own cleanup and resource bounds
 
-```text
-Parent agent:
-  understand goal -> decide strategy -> choose/define agents
-  -> observe results -> decide next step
+A queued abort settles immediately. A late open must dispose without prompting. Streaming after cleanup cannot restart a timer. Waiters release listeners when the wait ends; cancellation of the wait alone cannot stop another caller's work. Abort, disposal and scope changes must tolerate repeated calls. Time-bound non-cooperative cleanup and report uncertainty rather than waiting forever.
 
-Engine:
-  validate policy -> launch child session -> execute
-  -> return result and control handles
-```
+No always-on timer, watcher, result file, daemon or background policy loop. A visible widget needs a clock only for elapsed time and recent-row expiry. Headless sessions need none.
 
-The engine must not silently make product decisions for the parent, and the parent must not bypass the engine's safety bounds.
+## 9. Keep the contract executable
 
-## Decision checklist
-
-Before adding a feature to the core, ask:
-
-1. Does it add a fixed flow where the parent could already compose the result?
-2. Does it impose a default role, workflow or opinion the user did not choose?
-3. Does it create a second execution path?
-4. Is the benefit measurable in leverage, reliability, speed or token cost?
-5. Is the safety constraint enforced by the host rather than left to the model?
-6. Does failure close the operation instead of reporting optimistic success?
-7. Can the parent still understand, inspect and control what is running?
-
-If a proposal fails these questions, it does not belong in the core.
-
-## Non-goals for the core
-
-- Bundled default agents
-- Fixed chains or workflow scripting engines
-- Schedules, missions and project management
-- Always-on background daemons
-- Implicit compatibility layers for removed behavior
-- UI, inspector and external integrations before they are needed
-- Pretending policy rules are a hard OS security boundary
-
-## Current mapping
-
-| Principle | Current implementation |
-|---|---|
-| Primitives over flows | `subagent`, `subagent_wait`, `subagent_status`, `subagent_steer`, `subagent_stop` |
-| No default roles | no bundled agents; `subagent_agents({ define })` and inline `agent` definitions |
-| Code size | small `src/` core with one `ChildSession` execution path |
-| Hard boundaries | timeouts, abort/dispose, concurrency queue, budgets, `allowedRoots`, `allowedModels`, `readOnly`, `errorKind` |
-| Conservative defaults | in-memory sessions and run registry; no daemon, files or polling |
-| Parent orchestrates | detached handles + wait/status/steer/stop; parent chooses every next call |
+Test both the observed outcome and the forbidden side effect: no late prompt, no hidden run, no over-budget write, no duplicate stop, no replay during inspection. Use synthetic data and a loopback provider to check the installed Pi interfaces, not just mocks. Keep costs, limitations, compatibility and verification steps in the [README](README.md), [development notes](DEVELOPMENT.md) and [changelog](CHANGELOG.md).

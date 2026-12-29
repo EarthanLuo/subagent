@@ -365,6 +365,10 @@ function fakePiEnvironment(availableModels: FakeModel[]) {
 	const session = {
 		sessionId: "s1",
 		messages: [],
+		model: undefined as FakeModel | undefined,
+		thinkingLevel: undefined as string | undefined,
+		agent: {},
+		getCallableToolNames: () => [],
 		async prompt() {},
 		async steer() {},
 		subscribe() {
@@ -376,11 +380,11 @@ function fakePiEnvironment(availableModels: FakeModel[]) {
 	};
 	const pi = {
 		getAgentDir: () => tempDir("pi-host-home-"),
-		SettingsManager: { create: () => ({}) },
-		DefaultResourceLoader: class {
-			constructor(_options: unknown) {}
-			async reload() {}
+		SettingsManager: {
+			fromStorage: () => ({ drainErrors: () => [], getGlobalSettings: () => ({}), getDefaultTools: () => undefined }),
+			inMemory: () => ({}),
 		},
+		createExtensionRuntime: () => ({}),
 		SessionManager: { inMemory: () => ({}) },
 		resolveCliModel: () => {
 			calls.resolveCliModel += 1;
@@ -388,9 +392,11 @@ function fakePiEnvironment(availableModels: FakeModel[]) {
 		},
 		createAgentSession: async (options: any) => {
 			created.push(options);
+			session.model = options.model;
+			session.thinkingLevel = options.thinkingLevel;
 			return { session };
 		},
-	};
+	} as unknown as Awaited<ReturnType<NonNullable<import("../src/pi-host.ts").PiHostDeps["loadPi"]>>>;
 	const host = new PiSessionHost({
 		loadPi: async () => pi,
 		runtime: async () => runtime as ModelRuntimeLike,

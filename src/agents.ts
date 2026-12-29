@@ -3,7 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentProfile, ThinkingLevel } from "./types.ts";
 
-const THINKING_LEVELS = new Set<ThinkingLevel>(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+import { asThinkingLevel } from "./plan.ts";
 
 export interface AgentDefinitionInput {
 	name: string;
@@ -65,16 +65,17 @@ export function parseAgentMarkdown(content: string, fallbackName: string, source
 	}
 
 	const thinkingRaw = fields.get("thinking")?.trim();
-	const thinking = thinkingRaw && THINKING_LEVELS.has(thinkingRaw as ThinkingLevel) ? thinkingRaw as ThinkingLevel : undefined;
+	const thinking = asThinkingLevel(thinkingRaw);
+	if (thinkingRaw && !thinking) throw new Error("Invalid agent thinking level.");
 	const toolsRaw = fields.get("tools");
 	const excludeRaw = fields.get("excludeTools");
-	const tools = toolsRaw ? parseList(toolsRaw) : undefined;
+	const tools = toolsRaw !== undefined ? parseList(toolsRaw) : undefined;
 
 	return {
 		name: fields.get("name")?.trim() || fallbackName,
 		description: fields.get("description")?.trim() || "",
 		systemPrompt: body.trim() || fields.get("systemPrompt")?.trim() || "",
-		...(tools?.length ? { tools } : {}),
+		...(tools ? { tools } : {}),
 		...(excludeRaw ? { excludeTools: parseList(excludeRaw) } : {}),
 		...(fields.get("model") ? { model: fields.get("model") } : {}),
 		...(thinking ? { thinking } : {}),
@@ -91,7 +92,8 @@ export function profileFromDefinition(input: AgentDefinitionInput, source: "runt
 	if (!name) throw new Error("subagent: agent definition requires a non-empty name.");
 	const systemPrompt = input.systemPrompt?.trim();
 	if (!systemPrompt) throw new Error(`subagent: agent '${name}' requires a non-empty systemPrompt.`);
-	if (input.thinking !== undefined && !THINKING_LEVELS.has(input.thinking)) {
+	if (name.length > 80 || systemPrompt.length > 100_000) throw new Error("subagent: agent name or system prompt exceeds the size limit.");
+	if (input.thinking !== undefined && !asThinkingLevel(input.thinking)) {
 		throw new Error(`subagent: invalid thinking level '${String(input.thinking)}'.`);
 	}
 	const tools = input.tools?.map((tool) => tool.trim()).filter(Boolean);
@@ -100,7 +102,7 @@ export function profileFromDefinition(input: AgentDefinitionInput, source: "runt
 		name,
 		description: input.description?.trim() ?? "",
 		systemPrompt,
-		...(tools?.length ? { tools } : {}),
+		...(tools ? { tools } : {}),
 		...(excludeTools?.length ? { excludeTools } : {}),
 		...(input.model?.trim() ? { model: input.model.trim() } : {}),
 		...(input.thinking ? { thinking: input.thinking } : {}),
@@ -141,7 +143,7 @@ export class AgentRegistry {
 	private readonly agentDir: string;
 
 	constructor(options: AgentRegistryOptions = {}) {
-		this.agentDir = options.agentDir ?? path.join(os.homedir(), ".pi", "agent");
+		this.agentDir = options.agentDir ?? process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent");
 		readAgentDir(path.join(this.agentDir, "agents"), "user", this.user);
 	}
 
@@ -163,16 +165,21 @@ export class AgentRegistry {
 		return this.defined.delete(name.trim());
 	}
 
-	resolve(name: string, cwd: string): AgentProfile {
+	reset(): void {
+		this.defined.clear();
+		this.projectCache.clear();
+	}
+
+	resolve(name: string, cwd: string, projectTrusted = true): AgentProfile {
 		const key = name.trim();
-		const profile = this.defined.get(key) ?? this.projectAgents(cwd).get(key) ?? this.user.get(key);
+		const profile = this.defined.get(key) ?? (projectTrusted ? this.projectAgents(cwd).get(key) : undefined) ?? this.user.get(key);
 		if (profile) return profile;
-		const available = [...new Set([...this.defined.keys(), ...this.projectAgents(cwd).keys(), ...this.user.keys()])].sort();
+		const available = this.list(cwd, projectTrusted).map((agent) => agent.name);
 		throw new Error(`Unknown agent '${key}'. Available agents: ${available.join(", ") || "(none)"}. Use subagent_agents({ define }) to define one.`);
 	}
 
-	list(cwd: string): AgentProfile[] {
-		const merged = new Map<string, AgentProfile>([...this.user, ...this.projectAgents(cwd), ...this.defined]);
+	list(cwd: string, projectTrusted = true): AgentProfile[] {
+		const merged = new Map<string, AgentProfile>([...this.user, ...(projectTrusted ? this.projectAgents(cwd) : []), ...this.defined]);
 		return [...merged.values()].sort((a, b) => a.name.localeCompare(b.name));
 	}
 }
